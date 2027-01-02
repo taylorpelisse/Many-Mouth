@@ -1,18 +1,14 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -162,21 +158,6 @@ func (g *Gateway) prepareAndServe(w http.ResponseWriter, r *http.Request, req *m
 	opts.conversationFamily = g.conversationFamily(req, r, namespace, extras)
 	req.ConversationFamily = opts.conversationFamily
 	req.ImageScope = imageScope(conversationKey, explicitKey, req.ClientIP)
-	// 远程图片统一转成 data URL，放在会话键计算之后。
-	g.inlineRemoteImages(r.Context(), req.Messages)
-	// 未声明工具时忽略 tool_choice，避免 required 触发上游 502。
-	if len(req.Tools) == 0 {
-		req.ToolChoice = nil
-	}
-	// 带工具结果的轮次不再强制调用工具（但用户显式 tool_choice:none 必须保留）。
-	for _, msg := range req.Messages {
-		if msg.Role == model.RoleTool {
-			if req.ToolChoice != nil && req.ToolChoice.Mode != "none" {
-				req.ToolChoice = nil
-			}
-			break
-		}
-	}
 	requestedAccount := requestedAccountID(r, extras)
 	originalModel := strings.TrimSpace(req.Model)
 	opts.responseModel = originalModel
@@ -269,11 +250,15 @@ func (g *Gateway) prepareAndServe(w http.ResponseWriter, r *http.Request, req *m
 		return
 	}
 	if resolved != nil {
-		canonical := resolved.Channel + "-" + resolved.ConfigName
-		if strings.HasSuffix(strings.ToLower(resolved.ModelName), "__max") {
-			canonical += "__max"
+		// Auto 类模型（auto / ide-auto 等）没有具体 ConfigName，保留原始模型名交给 provider 解析；
+		// 否则会拼出 "ide-" 这类残名导致二次解析 404。
+		if strings.TrimSpace(resolved.ConfigName) != "" {
+			canonical := resolved.Channel + "-" + resolved.ConfigName
+			if strings.HasSuffix(strings.ToLower(resolved.ModelName), "__max") {
+				canonical += "__max"
+			}
+			req.Model = canonical
 		}
-		req.Model = canonical
 		opts.resolved = resolved
 		if req.ReasoningEffort != "" {
 			if g.cfg != nil && g.cfg.ReasoningMapping {
@@ -402,6 +387,22 @@ func (g *Gateway) serveChat(
 	started time.Time,
 	requestedAccount string,
 ) {
+	// Trae 工具调用靠 prompt 驱动：未声明工具时忽略 tool_choice（避免 required 触发上游 502），
+	// 带工具结果的轮次不再强制调用工具（但用户显式 tool_choice:none 必须保留）。
+	// 标准 OpenAI 兼容后端（xhx/buddy）不改写客户端的 tool_choice。
+	if providerID == "trae" {
+		if len(req.Tools) == 0 {
+			req.ToolChoice = nil
+		}
+		for _, msg := range req.Messages {
+			if msg.Role == model.RoleTool {
+				if req.ToolChoice != nil && req.ToolChoice.Mode != "none" {
+					req.ToolChoice = nil
+				}
+				break
+			}
+		}
+	}
 	basePolicy := model.PickPolicy{
 		APIKeyID:        auth.KeyID,
 		PoolID:          auth.poolForProvider(providerID),
@@ -576,12 +577,11 @@ attemptLoop:
 				lastErr = failErr
 				continue attemptLoop
 			}
-			web := opts.resolved != nil && opts.resolved.Web
 			hint := ""
 			if hs, ok := stream.(interface{ ChannelHint() string }); ok {
 				hint = hs.ChannelHint()
 			}
-			stream = newPostProcessStream(req, stream, g.cfg, web)
+			stream = newPostProcessStream(req, stream, g.cfg)
 			if hint != "" {
 				opts.channel = hint
 				switch hint {
@@ -1056,128 +1056,6 @@ func clientName(r *http.Request) string {
 	return "api"
 }
 
-// inlineRemoteImages 把消息里的远程图片下载成 data URL。
-func (g *Gateway) inlineRemoteImages(ctx context.Context, messages []model.Message) {
-	for i := range messages {
-		for j := range messages[i].Content {
-			part := &messages[i].Content[j]
-			if part.Type != "image_url" && part.Type != "image" && part.Type != "input_image" {
-				continue
-			}
-			url := strings.TrimSpace(part.ImageURL)
-			if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-				continue
-			}
-			if dataURL := remoteImageDataURL(ctx, g.client, url); dataURL != "" {
-				part.ImageURL = dataURL
-			}
-		}
-	}
-}
-
-const remoteImageMaxBytes = 20 * 1024 * 1024
-
-func hostIsPublic(host string) bool {
-	ips, err := net.LookupIP(host)
-	if err != nil || len(ips) == 0 {
-		return false
-	}
-	for _, ip := range ips {
-		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-			ip.IsMulticast() || ip.IsUnspecified() || !ip.IsGlobalUnicast() {
-			return false
-		}
-	}
-	return true
-}
-
-func remoteMediaType(raw []byte, declared string) string {
-	if strings.HasPrefix(declared, "image/") {
-		return declared
-	}
-	if bytes.HasPrefix(raw, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
-		return "image/png"
-	}
-	if len(raw) >= 2 && raw[0] == 0xff && raw[1] == 0xd8 {
-		return "image/jpeg"
-	}
-	if bytes.HasPrefix(raw, []byte("GIF87a")) || bytes.HasPrefix(raw, []byte("GIF89a")) {
-		return "image/gif"
-	}
-	if len(raw) >= 12 && bytes.Equal(raw[:4], []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP")) {
-		return "image/webp"
-	}
-	return ""
-}
-
-// remoteImageDataURL 下载远程图片并转成 data URL，只允许公网地址与 3 次重定向。
-func remoteImageDataURL(ctx context.Context, client *http.Client, rawURL string) string {
-	if client == nil {
-		client = egress.NewHTTPClient(30 * time.Second)
-	}
-	noRedirect := &http.Client{
-		Transport: client.Transport,
-		Timeout:   client.Timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	current := rawURL
-	for i := 0; i < 4; i++ {
-		parsed, err := url.Parse(current)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-			return ""
-		}
-		if !hostIsPublic(parsed.Hostname()) {
-			return ""
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
-		if err != nil {
-			return ""
-		}
-		req.Header.Set("Accept", "image/*")
-		resp, err := noRedirect.Do(req)
-		if err != nil {
-			return ""
-		}
-		switch resp.StatusCode {
-		case 301, 302, 303, 307, 308:
-			location := resp.Header.Get("Location")
-			resp.Body.Close()
-			if location == "" {
-				return ""
-			}
-			if base, err := url.Parse(current); err == nil {
-				if ref, err := url.Parse(location); err == nil {
-					current = base.ResolveReference(ref).String()
-					continue
-				}
-			}
-			return ""
-		case 200:
-			if resp.ContentLength > remoteImageMaxBytes {
-				resp.Body.Close()
-				return ""
-			}
-			data, err := io.ReadAll(io.LimitReader(resp.Body, remoteImageMaxBytes+1))
-			resp.Body.Close()
-			if err != nil || len(data) == 0 || len(data) > remoteImageMaxBytes {
-				return ""
-			}
-			declared := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
-			media := remoteMediaType(data, declared)
-			if media == "" {
-				return ""
-			}
-			return "data:" + media + ";base64," + base64.StdEncoding.EncodeToString(data)
-		default:
-			resp.Body.Close()
-			return ""
-		}
-	}
-	return ""
-}
-
 // --- 响应输出 ---
 
 var (
@@ -1363,6 +1241,8 @@ func (g *Gateway) streamResponse(
 	}
 	var rawUsage *model.Usage
 	contextCompacted := false
+	contextGatewayCompacted := false
+	contextTrimmed := false
 	toolCalls := 0
 	status := http.StatusOK
 	errorText := ""
@@ -1373,6 +1253,12 @@ func (g *Gateway) streamResponse(
 	emit := func(ev model.ChatEvent) {
 		if ev.ContextCompacted {
 			contextCompacted = true
+		}
+		if ev.ContextGatewayCompacted {
+			contextGatewayCompacted = true
+		}
+		if ev.ContextTrimmed {
+			contextTrimmed = true
 		}
 		if ev.Usage != nil {
 			u := *ev.Usage
@@ -1386,7 +1272,7 @@ func (g *Gateway) streamResponse(
 			emittedContent = true
 			producedChars += utf8.RuneCountInString(ev.Text)
 		}
-		if ev.Type == model.EventReasoningDelta && ev.Reasoning != "" {
+		if ev.Type == model.EventReasoningDelta && ev.Reasoning != "" && !ev.Synthetic {
 			emittedReasoning = true
 			producedChars += utf8.RuneCountInString(ev.Reasoning)
 		}
@@ -1418,7 +1304,7 @@ func (g *Gateway) streamResponse(
 			rawPrompt = rawUsage.PromptTokens
 		}
 		produced := rawUsage != nil || emittedContent || emittedReasoning || sawTool || toolCalls > 0
-		g.recordStreamUsage(req, opts, auth, acct.ID, status, rawUsage, rawPrompt, firstTokenMS, started, errorText, toolCalls, produced, producedChars, contextCompacted)
+		g.recordStreamUsage(req, opts, auth, acct.ID, status, rawUsage, rawPrompt, firstTokenMS, started, errorText, toolCalls, produced, producedChars, contextCompacted, contextGatewayCompacted, contextTrimmed)
 		if status == http.StatusOK && providerID == "xhx" && rawUsage != nil {
 			g.attachProviderRealtimeBilling(req, acct.ID, rawUsage)
 		}
@@ -1536,7 +1422,7 @@ func newStreamEncoder(req *model.ChatRequest, opts chatOptions) protocol.StreamE
 	base := protocol.Options{
 		RequestID: req.RequestID, Model: req.Model, Stream: true, MaxTokens: opts.maxTokens,
 		PreviousResponseID: opts.previousResponseID, ParallelToolCalls: opts.parallelToolCalls,
-		CustomTools: opts.customTools,
+		CustomTools: opts.customTools, Thinking: req.Thinking, Store: &opts.storeResponses,
 	}
 	if opts.responseModel != "" {
 		base.Model = opts.responseModel
@@ -1573,6 +1459,8 @@ func (g *Gateway) nonStreamResponse(
 	events := make([]model.ChatEvent, 0, 16)
 	var rawUsage *model.Usage
 	contextCompacted := false
+	contextGatewayCompacted := false
+	contextTrimmed := false
 	firstTokenMS := int(time.Since(started).Milliseconds())
 	toolCalls := 0
 	emittedContent := false
@@ -1582,6 +1470,12 @@ func (g *Gateway) nonStreamResponse(
 	appendEvent := func(ev model.ChatEvent) {
 		if ev.ContextCompacted {
 			contextCompacted = true
+		}
+		if ev.ContextGatewayCompacted {
+			contextGatewayCompacted = true
+		}
+		if ev.ContextTrimmed {
+			contextTrimmed = true
 		}
 		if ev.Usage != nil {
 			u := *ev.Usage
@@ -1595,7 +1489,7 @@ func (g *Gateway) nonStreamResponse(
 			emittedContent = true
 			producedChars += utf8.RuneCountInString(ev.Text)
 		}
-		if ev.Type == model.EventReasoningDelta && ev.Reasoning != "" {
+		if ev.Type == model.EventReasoningDelta && ev.Reasoning != "" && !ev.Synthetic {
 			emittedReasoning = true
 			producedChars += utf8.RuneCountInString(ev.Reasoning)
 		}
@@ -1620,7 +1514,7 @@ func (g *Gateway) nonStreamResponse(
 		return rawUsage != nil || emittedContent || emittedReasoning || sawTool || toolCalls > 0
 	}
 	recordUsageNow := func(statusCode int, errText string) {
-		g.recordStreamUsage(req, opts, auth, acct.ID, statusCode, rawUsage, rawPrompt(), firstTokenMS, started, errText, toolCalls, produced(), producedChars, contextCompacted)
+		g.recordStreamUsage(req, opts, auth, acct.ID, statusCode, rawUsage, rawPrompt(), firstTokenMS, started, errText, toolCalls, produced(), producedChars, contextCompacted, contextGatewayCompacted, contextTrimmed)
 	}
 	for {
 		ev, err := stream.Next(ctx)
@@ -1679,7 +1573,7 @@ func (g *Gateway) nonStreamResponse(
 		result, encErr := protocol.EncodeResponsesNonStream(encReq, events, protocol.ResponsesNonStreamOptions{
 			Model: encReq.Model, PreviousResponseID: opts.previousResponseID,
 			CustomTools: opts.customTools, ParallelToolCalls: opts.parallelToolCalls,
-			MaxOutputTokens: opts.maxTokens,
+			MaxOutputTokens: opts.maxTokens, Store: &opts.storeResponses,
 		})
 		if encErr != nil {
 			err = encErr
@@ -1731,33 +1625,37 @@ func (g *Gateway) recordStreamUsage(
 	produced bool,
 	producedChars int,
 	contextCompacted bool,
+	contextGatewayCompacted bool,
+	contextTrimmed bool,
 ) {
 	if status != http.StatusOK {
 		g.metrics.ErrorsTotal.Add(1)
 	}
 	rec := usageRecord{
-		RequestID:        req.RequestID,
-		APIKeyID:         auth.KeyID,
-		AccountID:        accountID,
-		Provider:         req.Provider,
-		Model:            opts.responseModel,
-		Endpoint:         opts.endpoint,
-		Status:           status,
-		FirstToken:       firstTokenMS,
-		LatencyMS:        int(time.Since(started).Milliseconds()),
-		Error:            errorText,
-		SourceIP:         req.ClientIP,
-		Client:           opts.clientName,
-		Reasoning:        req.ReasoningEffort,
-		ToolCalls:        toolCalls,
-		ConversationKey:  opts.conversationKey,
-		ToolsUsed:        opts.toolsUsed,
-		Transport:        opts.transport,
-		ContextWindow:    opts.contextWindow,
-		ContextCompacted: contextCompacted,
-		Truncated:        opts.truncated,
-		EstimateFailure:  status != http.StatusOK && produced,
-		ProducedChars:    producedChars,
+		RequestID:               req.RequestID,
+		APIKeyID:                auth.KeyID,
+		AccountID:               accountID,
+		Provider:                req.Provider,
+		Model:                   opts.responseModel,
+		Endpoint:                opts.endpoint,
+		Status:                  status,
+		FirstToken:              firstTokenMS,
+		LatencyMS:               int(time.Since(started).Milliseconds()),
+		Error:                   errorText,
+		SourceIP:                req.ClientIP,
+		Client:                  opts.clientName,
+		Reasoning:               req.ReasoningEffort,
+		ToolCalls:               toolCalls,
+		ConversationKey:         opts.conversationKey,
+		ToolsUsed:               opts.toolsUsed,
+		Transport:               opts.transport,
+		ContextWindow:           opts.contextWindow,
+		ContextCompacted:        contextCompacted,
+		ContextGatewayCompacted: contextGatewayCompacted,
+		ContextTrimmed:          contextTrimmed,
+		Truncated:               opts.truncated,
+		EstimateFailure:         status != http.StatusOK && produced,
+		ProducedChars:           producedChars,
 	}
 	if rec.Model == "" {
 		rec.Model = req.Model

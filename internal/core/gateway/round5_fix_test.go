@@ -120,7 +120,7 @@ func TestPreflightReturnsSyntheticQueueNoticeImmediately(t *testing.T) {
 		delays: []time.Duration{0, 300 * time.Millisecond, 0},
 	}
 	req := &model.ChatRequest{RequestID: "req-queue-notice", Stream: true}
-	pp := newPostProcessStream(req, inner, testConfig(), false)
+	pp := newPostProcessStream(req, inner, testConfig())
 	start := time.Now()
 	buffered, ok, apiErr := g.preflightStream(context.Background(), pp, time.Second)
 	if apiErr != nil || !ok {
@@ -137,7 +137,7 @@ func TestPreflightReturnsSyntheticQueueNoticeImmediately(t *testing.T) {
 func TestPreflightQueueContinueStillQueued(t *testing.T) {
 	g := New(testConfig(), nil, nil, nil)
 	req := &model.ChatRequest{RequestID: "req-queue-continue", Stream: true}
-	pp := newPostProcessStream(req, &mockStream{events: []model.ChatEvent{{Type: model.EventQueueContinue}}}, testConfig(), false)
+	pp := newPostProcessStream(req, &mockStream{events: []model.ChatEvent{{Type: model.EventQueueContinue}}}, testConfig())
 	_, ok, apiErr := g.preflightStream(context.Background(), pp, time.Second)
 	if ok || apiErr == nil || apiErr.Status != http.StatusServiceUnavailable || apiErr.Code != "queued" {
 		t.Fatalf("queue_continue should return 503 queued, got ok=%v err=%+v", ok, apiErr)

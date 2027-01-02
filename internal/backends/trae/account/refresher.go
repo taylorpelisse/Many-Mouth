@@ -64,12 +64,6 @@ type RefresherOptions struct {
 	HTTPClient    *http.Client
 }
 
-func NewRefresher(store *Store, client *http.Client, refreshWindow int64, enabled bool) *Refresher {
-	return NewRefresherWithOptions(store, RefresherOptions{
-		HTTPClient: client, RefreshWindow: refreshWindow, Enabled: enabled,
-	})
-}
-
 func NewRefresherWithOptions(store *Store, opts RefresherOptions) *Refresher {
 	client := opts.HTTPClient
 	if client == nil {

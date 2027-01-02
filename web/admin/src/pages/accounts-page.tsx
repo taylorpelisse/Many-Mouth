@@ -310,7 +310,7 @@ type AccountHealth = {
   icon?: ComponentType<{ className?: string }>;
   /** 冷却到期时间（unix 秒），用于实时倒计时 */
   cooldownUntil?: number | null;
-  /** 上游错误码，默认换行显示在状态下方 */
+  /** 上游错误码，换行显示在状态下方（如「冷却中」下一行 4011） */
   code?: string;
 };
 
@@ -339,19 +339,15 @@ function accountHealth(account: Account): AccountHealth {
     };
   }
   if (account.status === "cooldown") {
-    // 原因里带状态码（HTTP 429 / HTTP 502 / code 4001 …）：直接显示在状态上，
-    // 不打开详情也能区分是哪类冷却。
+    // 雪花图标 + 倒计时，错误码换行显示在状态下方；悬浮提示显示原文。
     const reason = account.status_reason || "";
-    const code = extractErrorCode(reason);
     const status = resolveStatus("cooldown", "account");
-    // 状态用 lucide 的雪花图标代替「冷却中」文字，剩余时间由 CooldownRemaining 每秒倒计时，
-    // 错误码单独换行显示在状态下方。
     return {
       key: "abnormal",
       label: formatCooldownRemaining(account.cooldown_until),
       icon: Snowflake,
       cooldownUntil: account.cooldown_until,
-      code: code || undefined,
+      code: extractErrorCode(reason) || undefined,
       detail: describeAccountReason(reason) || "风控/配额冷却",
       tone: status.tone,
     };
@@ -1211,7 +1207,8 @@ function TraeAccountsPage() {
                       else rowRefs.current.delete(account.id);
                     }}
                     className={cn(
-                      dragging && "relative z-20 bg-card shadow-lg hover:bg-card",
+                      dragging &&
+                        "account-row-dragging relative z-20 shadow-lg",
                       dragView && !dragging && "transition-transform duration-150 ease-out",
                     )}
                     style={
@@ -1438,9 +1435,7 @@ function TraeAccountsPage() {
                           }
                           className={cn(
                             "touch-none select-none",
-                            sortable
-                              ? "cursor-grab active:cursor-grabbing"
-                              : "cursor-not-allowed opacity-40",
+                            !sortable && "cursor-not-allowed opacity-40",
                             dragging && "text-accent",
                           )}
                           onPointerDown={(event) => beginSort(event, account.id)}

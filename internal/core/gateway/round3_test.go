@@ -3,9 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,14 +18,12 @@ import (
 	"github.com/many-mouth/many-mouth/internal/core/update"
 )
 
-func TestNoToolsIgnoresToolChoice(t *testing.T) {
+func TestToolChoiceNormalizedOnlyForTrae(t *testing.T) {
 	cfg := testConfig()
 	db := newTestDB(t)
-	reg := provider.NewRegistry()
-	mp := &mockProvider{id: "mock", order: []string{"a1"}}
-	var captured *model.ChatRequest
 	var mu sync.Mutex
-	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
+	var captured *model.ChatRequest
+	open := func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
 		mu.Lock()
 		captured = req
 		mu.Unlock()
@@ -36,12 +32,16 @@ func TestNoToolsIgnoresToolChoice(t *testing.T) {
 			{Type: model.EventFinish, FinishReason: "stop"},
 		}}, nil
 	}
+	body := `{"model":"%s/test","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}`
+
+	// 非 Trae 后端：未声明工具也保留客户端 tool_choice，不做改写。
+	reg := provider.NewRegistry()
+	mp := &mockProvider{id: "mock", order: []string{"a1"}, open: open}
 	_ = reg.Register(mp)
 	g := New(cfg, db, reg, nil)
 	mux := http.NewServeMux()
 	g.Routes(mux)
-	body := `{"model":"mock/test","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}`
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(fmt.Sprintf(body, "mock")))
 	req.Header.Set("Authorization", "Bearer sk-static")
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
@@ -49,9 +49,30 @@ func TestNoToolsIgnoresToolChoice(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	mu.Lock()
+	got := captured
+	mu.Unlock()
+	if got == nil || got.ToolChoice == nil || got.ToolChoice.Mode != "required" {
+		t.Fatalf("non-trae provider must keep client tool_choice: %+v", got)
+	}
+
+	// Trae：未声明工具时忽略 tool_choice。
+	treg := provider.NewRegistry()
+	tmp := &mockProvider{id: "trae", order: []string{"a1"}, open: open}
+	_ = treg.Register(tmp)
+	tg := New(cfg, db, treg, nil)
+	tmux := http.NewServeMux()
+	tg.Routes(tmux)
+	treq := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(fmt.Sprintf(body, "trae")))
+	treq.Header.Set("Authorization", "Bearer sk-static")
+	trec := httptest.NewRecorder()
+	tmux.ServeHTTP(trec, treq)
+	if trec.Code != http.StatusOK {
+		t.Fatalf("trae status=%d body=%s", trec.Code, trec.Body.String())
+	}
+	mu.Lock()
 	defer mu.Unlock()
 	if captured == nil || captured.ToolChoice != nil {
-		t.Fatalf("tool_choice should be cleared without tools: %+v", captured)
+		t.Fatalf("trae must clear tool_choice without tools: %+v", captured)
 	}
 }
 
@@ -298,84 +319,21 @@ func TestAllowedAccountsAppliesToAllProviders(t *testing.T) {
 	}
 }
 
-func TestPostProcessModelOutputErrorsNotAccountFault(t *testing.T) {
-	cfg := testConfig()
-	cfg.ReasoningAsContent = true
-	cfg.StrictToolArgs = true
-	tools := []model.Tool{{
-		Type: "function",
-		Function: model.ToolFunctionDefinition{
-			Name:       "f",
-			Parameters: json.RawMessage(`{"type":"object","properties":{"count":{"type":"integer"}}}`),
-		},
-	}}
-	cases := []struct {
-		name   string
-		req    *model.ChatRequest
-		events []model.ChatEvent
-		code   string
-	}{
-		{
-			name: "tool_required",
-			req:  &model.ChatRequest{Model: "ide-m", Tools: tools, ToolChoice: &model.ToolChoice{Mode: "required"}},
-			events: []model.ChatEvent{
-				{Type: model.EventTextDelta, Text: "hi"},
-				{Type: model.EventFinish, FinishReason: "stop"},
-			},
-			code: "tool_required",
-		},
-		{
-			name: "reasoning_only",
-			req:  &model.ChatRequest{Model: "ide-m", Tools: tools},
-			events: []model.ChatEvent{
-				{Type: model.EventReasoningDelta, Reasoning: "thinking"},
-				{Type: model.EventFinish, FinishReason: "stop"},
-			},
-			code: "reasoning_only",
-		},
-		{
-			name: "tool_call_failed",
-			req:  &model.ChatRequest{Model: "ide-m", Tools: tools},
-			events: []model.ChatEvent{
-				{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, ID: "c1", Name: "f", Arguments: `{bad`, Done: true}},
-				{Type: model.EventFinish, FinishReason: "stop"},
-			},
-			code: "tool_call_failed",
-		},
-		{
-			name: "empty_response",
-			req:  &model.ChatRequest{Model: "ide-m", Tools: tools},
-			events: []model.ChatEvent{
-				{Type: model.EventFinish, FinishReason: "stop"},
-			},
-			code: "empty_response",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			stream := newPostProcessStream(tc.req, &mockStream{events: tc.events}, cfg, false)
-			var found *model.APIError
-			for {
-				ev, err := stream.Next(context.Background())
-				if err != nil {
-					if errors.Is(err, io.EOF) {
-						break
-					}
-					t.Fatalf("next: %v", err)
-				}
-				if ev.Type == model.EventError {
-					found = ev.Err
-					break
-				}
+func TestModelOutputErrorsNotAccountFault(t *testing.T) {
+	// 这些错误码由后端转译层（如 Trae）产出：属于模型输出问题，不惩罚账号、不换号。
+	for _, code := range []string{"tool_required", "reasoning_only", "tool_call_failed", "unrecognized_tool_call", "empty_response"} {
+		t.Run(code, func(t *testing.T) {
+			err := model.NewAPIError(http.StatusBadGateway, code, code)
+			fault := false
+			err.AccountFault = &fault
+			if !isModelOutputFaultCode(err) {
+				t.Fatalf("%s must be a model output fault", code)
 			}
-			if found == nil || found.Code != tc.code {
-				t.Fatalf("error=%+v want code %s", found, tc.code)
+			if shouldReportFailure(err) {
+				t.Fatalf("%s must not report account failure", code)
 			}
-			if found.AccountFault == nil || *found.AccountFault {
-				t.Fatalf("%s must set AccountFault=false: %+v", tc.code, found)
-			}
-			if shouldReportFailure(found) {
-				t.Fatalf("%s must not report account failure", tc.code)
+			if shouldFailoverAPI(err) {
+				t.Fatalf("%s must not failover to another account", code)
 			}
 		})
 	}

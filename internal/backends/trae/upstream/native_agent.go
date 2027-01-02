@@ -32,15 +32,14 @@ import (
 
 // Agent v3 与 masticate 请求钉对齐官方客户端。
 const (
-	NativeCreatePath       = "/api/agent/v3/create_agent_task"
-	NativeCommitPath       = "/api/agent/v3/commit_toolcall_result"
-	NativeSyncHistoryPath  = "/api/agent/v3/sync_history_state"
-	NativeQueryHistoryPath = "/api/agent/v3/query_history_state"
-	UnsupportedToolResult  = "This tool is not available in this session: the client provides no implementation for it. Do not call it again. Use only the tools offered by the client, or answer the user directly."
-	MaxAutoRounds          = 2
-	McpServer              = "local"
-	ViewImageName          = "view_image"
-	NativeMcpToolPrefix    = "mcp_local_"
+	NativeCreatePath      = "/api/agent/v3/create_agent_task"
+	NativeCommitPath      = "/api/agent/v3/commit_toolcall_result"
+	NativeSyncHistoryPath = "/api/agent/v3/sync_history_state"
+	UnsupportedToolResult = "This tool is not available in this session: the client provides no implementation for it. Do not call it again. Use only the tools offered by the client, or answer the user directly."
+	MaxAutoRounds         = 2
+	McpServer             = "local"
+	ViewImageName         = "view_image"
+	NativeMcpToolPrefix   = "mcp_local_"
 )
 
 var NativeExtraHeaders = map[string]string{
@@ -154,11 +153,6 @@ func maskKey(master, pin []byte) []byte {
 // NativeWireBytes 序列化为上游请求体字节（紧凑 JSON）。
 func NativeWireBytes(body any) ([]byte, error) { return json.Marshal(body) }
 
-// EncryptNativeBody 用 masticate AES-256-GCM 加密请求体，返回 Base64 字节。
-func EncryptNativeBody(plain, pin []byte, at int64) ([]byte, error) {
-	return encryptNativeBody(plain, pin, at, false, nil)
-}
-
 // encryptNativeBodyReuse 在 plain 容量足够时原地加密，省去一份密文拷贝。
 // 调用后 plain 内容会被覆盖，调用方不可再复用。可选传入 cfg 应用设置项里的主密钥。
 func encryptNativeBodyReuse(plain, pin []byte, at int64, cfgs ...*config.Config) ([]byte, error) {
@@ -245,23 +239,6 @@ func nativeURLs(cfg *config.Config, path string) []string {
 
 type nativeBridgeTransportKey struct{}
 
-// WithNativeBridgeTransport 指定本次原生请求的 x-bridge-transport；frontier 场景使用 "aha"。
-func WithNativeBridgeTransport(ctx context.Context, transport string) context.Context {
-	transport = strings.TrimSpace(transport)
-	if transport == "" {
-		return ctx
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, nativeBridgeTransportKey{}, transport)
-}
-
-// WithNativeFrontier 标记 frontier 场景，x-bridge-transport 取官方值 "aha"。
-func WithNativeFrontier(ctx context.Context) context.Context {
-	return WithNativeBridgeTransport(ctx, "aha")
-}
-
 func normalizeBridgeTransport(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "reqwest", "aha", "zmq", "grpc":
@@ -292,10 +269,6 @@ func nativeBridgeTransport(ctx context.Context, fallback string) string {
 		fallback = "aha"
 	}
 	return fallback
-}
-
-func nativeHeaders(ctx context.Context, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, pin string, at int64, atMS int64) map[string]string {
-	return nativeHeadersForPath(ctx, cfg, ep, token, userID, device, pin, at, atMS, NativeCreatePath)
 }
 
 // nativeV3TimeoutPath 返回该 V3 端点是否携带 x-ahanet-timeout。
@@ -943,16 +916,16 @@ func nativeRequestOnceWithHeaders(ctx context.Context, client *http.Client, cfg 
 			return nil, lastFailure, routeMissing, nativeHTTPStatusError(status, detail)
 		}
 		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusGone || status == http.StatusNotImplemented {
-			return nil, lastFailure, routeMissing, &NativeUnavailable{Message: fmt.Sprintf("native HTTP %d: %s", status, detail), Deterministic: true}
+			return nil, lastFailure, routeMissing, &NativeUnavailable{Message: detail, Deterministic: true}
 		}
 		if status >= http.StatusInternalServerError {
 			lastFailure = fmt.Sprintf("native HTTP %d: %s", status, detail)
 			break
 		}
 		// 400 等请求侧错误只回退当前请求，不能标记为账号+模型级原生不可用，
-		// 否则一次参数/请求错误会让该账号该模型 10 分钟内所有对话都走文本桥。
+		// 否则一次参数/请求错误会让该账号该模型后续对话被误判为原生不可用。
 		return nil, lastFailure, routeMissing, &NativeUnavailable{
-			Message:       fmt.Sprintf("native HTTP %d: %s", status, detail),
+			Message:       detail,
 			Deterministic: status == http.StatusBadRequest && nativeModelUnsupportedText(strings.ToLower(detail)),
 		}
 	}
@@ -1544,14 +1517,14 @@ func nativeHTTPStatusError(status int, detail string) *UpstreamError {
 		code = codeString(parsed["code"])
 		message = firstString(parsed, "message", "error")
 	}
-	fullMessage := fmt.Sprintf("native HTTP %d: %s", status, detail)
-	if code == "4011" {
-		return &UpstreamError{Message: fullMessage, Status: http.StatusTooManyRequests, AccountFault: false, Code: code}
-	}
 	if message == "" {
 		message = detail
 	}
-	return &UpstreamError{Message: fullMessage, Status: status, AccountFault: true, Code: code}
+	message = ErrorMessageWithCode(message, code)
+	if code == "4011" {
+		return &UpstreamError{Message: message, Status: http.StatusTooManyRequests, AccountFault: false, Code: code}
+	}
+	return &UpstreamError{Message: message, Status: status, AccountFault: true, Code: code}
 }
 
 // nativeStreamErrorData 保留原生流错误类型语义：UpstreamError 传递 status/code/account_fault，
@@ -1669,44 +1642,6 @@ func nativeStateRequest(ctx context.Context, client *http.Client, cfg *config.Co
 		return nil, fmt.Errorf("native state %s code=%s message=%s", path, code, strValue(parsed["message"]))
 	}
 	return parsed, nil
-}
-
-func nativeMissingHistoryIDs(v any) []string {
-	switch list := v.(type) {
-	case []string:
-		return append([]string(nil), list...)
-	case []any:
-		out := make([]string, 0, len(list))
-		for _, item := range list {
-			switch m := item.(type) {
-			case string:
-				if m != "" {
-					out = append(out, m)
-				}
-			case map[string]any:
-				if id := firstNonEmpty(strValue(m["history_id"]), strValue(m["id"])); id != "" {
-					out = append(out, id)
-				}
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-// NativeQueryHistoryState 续聊前查询服务端缺失的 history_id。
-func NativeQueryHistoryState(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, historyIDs []string) ([]string, error) {
-	if len(historyIDs) == 0 {
-		return nil, nil
-	}
-	parsed, err := nativeStateRequest(ctx, client, cfg, ep, token, userID, device, map[string]any{
-		"history_id_list": historyIDs,
-	}, NativeQueryHistoryPath)
-	if err != nil {
-		return nil, err
-	}
-	return nativeMissingHistoryIDs(parsed["missing"]), nil
 }
 
 // NativeSyncHistoryState 向服务端确认已收到的本轮新增 history_id。
@@ -1857,16 +1792,16 @@ func NativeAdapt(ctx context.Context, events <-chan NativeSSEEvent, turn *Native
 					message = ErrorMessageWithCode(message, code)
 					lower := strings.ToLower(message)
 					if IsModelServiceUnavailable(code, message) {
-						// 上游模型服务瞬时内部错误：不降级文本桥，交给网关换号重试原生通道。
+						// 上游模型服务瞬时内部错误：不记账号故障，交给网关换号重试原生通道。
 						send(map[string]any{"event": "error", "data": map[string]any{
-							"code": code, "message": message, "status": 503, "account_fault": false,
+							"code": code, "message": message, "status": http.StatusServiceUnavailable, "account_fault": false,
 						}})
 						return
 					}
 					if IsContextLengthExceeded(code, message) || IsMessageTooLong(code, message) {
-						// 上下文超长 / 单条消息过长是请求侧问题：不冷却账号、不降级文本桥，直接以 400 返回。
+						// 上下文超长 / 单条消息过长是请求侧问题：不冷却账号，直接以 400 返回。
 						send(map[string]any{"event": "error", "data": map[string]any{
-							"code": code, "message": message, "status": 400, "account_fault": false,
+							"code": code, "message": message, "status": http.StatusBadRequest, "account_fault": false,
 						}})
 						return
 					}
@@ -2108,6 +2043,9 @@ type NativeSession struct {
 	ContSig string
 	// ChainSig 是截至上一轮助手回复的完整历史链哈希；续聊要求整条前缀一致，ContSig 只作初筛。
 	ChainSig string
+	// DeferredFollowup 是待送达的插话正文：插话两步 Step 1 又产出客户端工具调用时暂存到 pending 会话，
+	// 等工具循环结束、pending 工具结果回灌后仍在同会话补发，避免插话被静默丢弃。
+	DeferredFollowup string
 
 	// historiesLoaded 标记 Histories 是否已从库里加载，避免重复查询与重复解码。
 	historiesLoaded bool
@@ -2126,7 +2064,7 @@ func scanNativeSession(rows *sql.Rows) (*NativeSession, error) {
 	var after int
 	if err := rows.Scan(&s.ConversationKey, &s.ConversationID, &s.TaskID, &s.AgentRunID, &s.AccountID,
 		&s.RequestSeq, &pending, &s.UpdatedAt, &s.Protocol, &s.ContextID, &s.UserMessageID,
-		&historyIDs, &histories, &autoResults, &after, &s.Family, &s.Model, &s.ContSig, &s.ChainSig); err != nil {
+		&historyIDs, &histories, &autoResults, &after, &s.Family, &s.Model, &s.ContSig, &s.ChainSig, &s.DeferredFollowup); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(pending), &s.Pending)
@@ -2138,7 +2076,7 @@ func scanNativeSession(rows *sql.Rows) (*NativeSession, error) {
 	return s, nil
 }
 
-const nativeSessionCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, histories, auto_results, after_compaction, family, model, cont_sig, chain_sig"
+const nativeSessionCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, histories, auto_results, after_compaction, family, model, cont_sig, chain_sig, deferred_followup"
 
 func (s *NativeSessionStore) Get(ctx context.Context, key, conversationID string) (*NativeSession, error) {
 	if s == nil || s.db == nil || key == "" {
@@ -2203,7 +2141,7 @@ func (s *NativeSessionStore) ListFamily(ctx context.Context, family string) ([]*
 	return out, rows.Err()
 }
 
-const nativeSessionMetaCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, auto_results, after_compaction, family, model, cont_sig, chain_sig"
+const nativeSessionMetaCols = "conversation_key, conversation_id, task_id, agent_run_id, account_id, request_seq, pending, updated_at, protocol, context_id, user_message_id, history_ids, auto_results, after_compaction, family, model, cont_sig, chain_sig, deferred_followup"
 
 // scanNativeSessionMeta 扫描不含 histories 的会话元数据，避免列表查询把大体积历史全部解码进内存。
 func scanNativeSessionMeta(rows *sql.Rows) (*NativeSession, error) {
@@ -2212,7 +2150,7 @@ func scanNativeSessionMeta(rows *sql.Rows) (*NativeSession, error) {
 	var after int
 	if err := rows.Scan(&s.ConversationKey, &s.ConversationID, &s.TaskID, &s.AgentRunID, &s.AccountID,
 		&s.RequestSeq, &pending, &s.UpdatedAt, &s.Protocol, &s.ContextID, &s.UserMessageID,
-		&historyIDs, &autoResults, &after, &s.Family, &s.Model, &s.ContSig, &s.ChainSig); err != nil {
+		&historyIDs, &autoResults, &after, &s.Family, &s.Model, &s.ContSig, &s.ChainSig, &s.DeferredFollowup); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(pending), &s.Pending)
@@ -2319,17 +2257,17 @@ func (s *NativeSessionStore) Save(ctx context.Context, sess *NativeSession) erro
 	}
 	return s.db.Tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `
-		INSERT INTO native_sessions(`+nativeSessionCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		INSERT INTO native_sessions(`+nativeSessionCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(conversation_key, conversation_id) DO UPDATE SET task_id=excluded.task_id,
  agent_run_id=excluded.agent_run_id, account_id=excluded.account_id, request_seq=excluded.request_seq,
  pending=excluded.pending, updated_at=excluded.updated_at, protocol=excluded.protocol,
  context_id=excluded.context_id, user_message_id=excluded.user_message_id,
  history_ids=excluded.history_ids, histories=excluded.histories, auto_results=excluded.auto_results,
  after_compaction=excluded.after_compaction, family=excluded.family, model=excluded.model,
- cont_sig=excluded.cont_sig, chain_sig=excluded.chain_sig`,
+ cont_sig=excluded.cont_sig, chain_sig=excluded.chain_sig, deferred_followup=excluded.deferred_followup`,
 			sess.ConversationKey, sess.ConversationID, sess.TaskID, sess.AgentRunID, sess.AccountID,
 			seq, string(pending), time.Now().Unix(), protocol, sess.ContextID, sess.UserMessageID,
-			string(historyIDs), string(histories), string(autoResults), after, sess.Family, sess.Model, sess.ContSig, sess.ChainSig); err != nil {
+			string(historyIDs), string(histories), string(autoResults), after, sess.Family, sess.Model, sess.ContSig, sess.ChainSig, sess.DeferredFollowup); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx,

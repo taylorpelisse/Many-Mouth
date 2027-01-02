@@ -66,3 +66,19 @@ type SessionProvider interface {
 	// CompactSession 压缩指定会话的历史，返回含 branch_id/context_id/history_ids/updated/after_compaction 的结果。
 	CompactSession(ctx context.Context, conversationKey, branchID, prompt string) (map[string]any, error)
 }
+
+// CreditExhaustionMarker 是可选能力：积分快照可用余额归零或上游刷新余额为 0 时，
+// 把账号置为积分耗尽停用（保留签到/积分刷新，按积分耗尽冷却设置到期恢复）。
+type CreditExhaustionMarker interface {
+	MarkSnapshotCreditExhausted(ctx context.Context, accountID string)
+}
+
+// MarkSnapshotCreditExhausted 在 backend 实现了 CreditExhaustionMarker 时触发快照积分耗尽停用。
+func MarkSnapshotCreditExhausted(ctx context.Context, p Provider, accountID string) {
+	if p == nil || accountID == "" {
+		return
+	}
+	if m, ok := p.(CreditExhaustionMarker); ok {
+		m.MarkSnapshotCreditExhausted(ctx, accountID)
+	}
+}

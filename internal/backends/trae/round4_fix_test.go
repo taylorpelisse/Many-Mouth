@@ -33,7 +33,7 @@ func TestV3CommitNativeUnavailableFallsBackNoRetry(t *testing.T) {
 	req := &model.ChatRequest{ConversationID: "conv-commit-fb", RequestID: "req-commit-fb", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
 	fallback := &fakeEventStream{events: []model.ChatEvent{{Type: model.EventTextDelta, Text: "fallback"}}}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-fb", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 2, false, func() (model.ChatStream, error) {
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-fb", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 2, false, false, func() (model.ChatStream, error) {
 		return fallback, nil
 	}, nil)
 	if !ok || stream != fallback {
@@ -386,7 +386,7 @@ func TestV5FallbackStopsContextAndClearsSession(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, NativeTools: true, NativeV5: true,
-		NativeRetries: 0,
+		NativeContinuation: true, NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx := context.Background()
@@ -532,7 +532,7 @@ func TestV5RewriteReusesExistingContext(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, NativeTools: true, NativeV5: true,
-		NativeRetries: 0,
+		NativeContinuation: true, NativeRetries: 0,
 	}, db)
 	p.billing = nil
 	ctx := context.Background()
@@ -790,7 +790,7 @@ func TestV3ContinuationFallbackClearsNativeSession(t *testing.T) {
 			}))
 			defer server.Close()
 			db := newTestDB(t)
-			p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: true, NativeRetries: 0}, db)
+			p := newTestProvider(t, &config.Config{ModelGateway: server.URL, NativeTools: true, NativeContinuation: true, NativeRetries: 0}, db)
 			p.billing = nil
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -983,7 +983,7 @@ func TestV3CommitNativeStreamRetries4011(t *testing.T) {
 	turn := &upstream.NativeTurn{ConversationID: "conv-commit-4011", SessionID: "conv-commit-4011", TaskID: "task-1", RequestSeq: 2, Protocol: "v3"}
 	req := &model.ChatRequest{ConversationID: "conv-commit-4011", RequestID: "req-commit-4011", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-4011", "ide-m", turn, map[string]any{"x": 1}, upstream.NativeCommitPath, true, nil, nil, 3, false, nil, nil)
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit-4011", "ide-m", turn, map[string]any{"x": 1}, upstream.NativeCommitPath, true, nil, nil, 3, false, false, nil, nil)
 	if !ok || stream == nil {
 		t.Fatalf("startNativeV3Stream ok=%v stream=%v", ok, stream)
 	}

@@ -2,9 +2,52 @@ package account
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha512"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 )
+
+// decryptTCForTest 解密 tc 信封，仅用于测试验证 EncryptTC / BuildRegisterPayload 的输出。
+func decryptTCForTest(body []byte) ([]byte, error) {
+	if len(body) < len(tcMagic)+32 || !bytes.Equal(body[:len(tcMagic)], tcMagic) {
+		return nil, errors.New("unexpected tc envelope")
+	}
+	random32 := body[len(tcMagic) : len(tcMagic)+32]
+	ciphertext := body[len(tcMagic)+32:]
+	key, iv := tcKDF(random32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	if len(ciphertext)%aes.BlockSize != 0 {
+		return nil, errors.New("invalid tc ciphertext")
+	}
+	plain := make([]byte, len(ciphertext))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, ciphertext)
+	payload, err := pkcs7Unpad(plain)
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) < 64 {
+		return nil, errors.New("truncated tc payload")
+	}
+	digest, compressed := payload[:64], payload[64:]
+	check := sha512.Sum512(compressed)
+	if !bytes.Equal(check[:], digest) {
+		return nil, errors.New("tc digest mismatch")
+	}
+	r, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
+}
 
 func TestEncryptTCGzipRoundTrip(t *testing.T) {
 	for _, raw := range [][]byte{
@@ -19,9 +62,9 @@ func TestEncryptTCGzipRoundTrip(t *testing.T) {
 		if !bytes.HasPrefix(enc, tcMagic) || len(enc) <= len(tcMagic)+32 {
 			t.Fatalf("unexpected envelope: %x", enc[:min(len(enc), 16)])
 		}
-		dec, err := DecryptTC(enc)
+		dec, err := decryptTCForTest(enc)
 		if err != nil {
-			t.Fatalf("DecryptTC: %v", err)
+			t.Fatalf("decryptTCForTest: %v", err)
 		}
 		if !bytes.Equal(dec, raw) {
 			t.Fatalf("round trip mismatch: got %q want %q", dec, raw)

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
 	"github.com/many-mouth/many-mouth/internal/core/config"
@@ -188,20 +187,6 @@ func TestOAuthSharedRealDeviceKeepsOriginal(t *testing.T) {
 	}
 	if dev2.MachineID != dev1.MachineID || dev2.DeviceName != dev1.DeviceName {
 		t.Fatalf("second account must keep original shared machine/name: %+v", dev2)
-	}
-}
-
-func TestImportRegisterDelayThreshold(t *testing.T) {
-	for _, count := range []int{0, 1, 2} {
-		if delay := importRegisterDelay(count); delay != 0 {
-			t.Fatalf("count=%d delay=%v, want 0", count, delay)
-		}
-	}
-	for i := 0; i < 20; i++ {
-		delay := importRegisterDelay(3)
-		if delay < time.Second || delay > 5*time.Second {
-			t.Fatalf("count>2 delay=%v out of 1-5s", delay)
-		}
 	}
 }
 

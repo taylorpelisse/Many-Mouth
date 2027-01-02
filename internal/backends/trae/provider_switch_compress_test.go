@@ -107,16 +107,17 @@ func runV3SwitchCompressReplay(t *testing.T, boundBalance float64) (string, bool
 	return capturedUserText(bodies[0], "user_input", "messages"), compacted
 }
 
+// 统一规则：所有全量重放（含积分换号）先量字节预算；预算装得下时原样重放，不因低余额提前压缩。
 func TestV3SwitchCompressMarksContextCompactedAndCondensesOldHistory(t *testing.T) {
 	prompt, compacted := runV3SwitchCompressReplay(t, 10)
-	if !compacted {
-		t.Fatal("switch compression should mark usage ContextCompacted (green input context in logs)")
+	if compacted {
+		t.Fatal("under-budget switch replay must not mark ContextCompacted")
 	}
-	if !strings.Contains(prompt, "已压缩") {
-		t.Fatalf("switch-compressed prompt should contain compressed marker, got %q", prompt)
+	if strings.Contains(prompt, "已压缩") || strings.Contains(prompt, "[folded") {
+		t.Fatalf("under-budget switch replay must not compress history, got %q", prompt)
 	}
-	if strings.Contains(prompt, "question-0 "+strings.Repeat("长", 200)) {
-		t.Fatal("old message should be condensed instead of replayed in full")
+	if !strings.Contains(prompt, "question-0 "+strings.Repeat("长", 200)) {
+		t.Fatal("old message should be replayed in full when under budget")
 	}
 	if !strings.Contains(prompt, "question-5 "+strings.Repeat("长", 200)) {
 		t.Fatal("recent messages should still be replayed in full")

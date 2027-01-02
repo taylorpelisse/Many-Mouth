@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"strconv"
-	"strings"
 )
 
 // orderedJSONNode 保留 JSON 对象的字段顺序。Go 的 map 无序，而参考实现依赖
@@ -165,70 +164,6 @@ func parseOrderedJSONObject(data []byte) (map[string]any, []string, bool) {
 	}
 	obj := node.toAny().(map[string]any)
 	return obj, append([]string(nil), node.keys...), true
-}
-
-// parseOrderedJSONWithOrders 解析顶层 JSON 对象，并记录各对象路径的键顺序。
-func parseOrderedJSONWithOrders(data []byte) (map[string]any, map[string][]string, bool) {
-	node, err := parseOrderedJSON(data)
-	if err != nil || node == nil || node.kind != '{' {
-		return nil, nil, false
-	}
-	orders := map[string][]string{}
-	obj := orderedNodeToAny(node, "", orders).(map[string]any)
-	return obj, orders, true
-}
-
-func marshalJSONNoEscape(v any) string {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return "null"
-	}
-	return strings.TrimSuffix(buf.String(), "\n")
-}
-
-func renderOrderedJSONNode(n *orderedJSONNode) string {
-	if n == nil {
-		return "null"
-	}
-	switch n.kind {
-	case '{':
-		var b strings.Builder
-		b.WriteByte('{')
-		for i, key := range n.keys {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(marshalJSONNoEscape(key))
-			b.WriteByte(':')
-			b.WriteString(renderOrderedJSONNode(n.obj[key]))
-		}
-		b.WriteByte('}')
-		return b.String()
-	case '[':
-		var b strings.Builder
-		b.WriteByte('[')
-		for i, item := range n.arr {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(renderOrderedJSONNode(item))
-		}
-		b.WriteByte(']')
-		return b.String()
-	case 's':
-		return marshalJSONNoEscape(n.str)
-	case 'n':
-		return n.num
-	case 'b':
-		if n.boolean {
-			return "true"
-		}
-		return "false"
-	default:
-		return "null"
-	}
 }
 
 func orderedKeysPresent(order []string, fields map[string]any) []string {

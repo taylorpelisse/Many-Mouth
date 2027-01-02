@@ -22,6 +22,7 @@ type anthropicBody struct {
 	Temperature   *float64          `json:"temperature"`
 	TopP          *float64          `json:"top_p"`
 	Metadata      map[string]any    `json:"metadata"`
+	Thinking      json.RawMessage   `json:"thinking"`
 }
 
 type anthropicSourceWire struct {
@@ -41,6 +42,7 @@ type anthropicBlockWire struct {
 	ToolUseID string               `json:"tool_use_id"`
 	Content   json.RawMessage      `json:"content"`
 	Title     string               `json:"title"`
+	IsError   bool                 `json:"is_error"`
 }
 
 func parseAnthropicMessagesRequest(r *http.Request, maxBytes int64) (*model.ChatRequest, error) {
@@ -67,6 +69,10 @@ func parseAnthropicMessagesRequest(r *http.Request, maxBytes int64) (*model.Chat
 		TopP:        body.TopP,
 		Stop:        body.StopSequences,
 		Metadata:    body.Metadata,
+	}
+	if thinking, effort := parseAnthropicThinking(body.Thinking); thinking {
+		req.Thinking = true
+		req.ReasoningEffort = effort
 	}
 	fillRequestMeta(req, r, raw)
 	if system := parseAnthropicSystem(body.System); system != "" {
@@ -126,6 +132,37 @@ func parseAnthropicSystem(raw json.RawMessage) string {
 	return ""
 }
 
+// parseAnthropicThinking 解析 thinking 参数：enabled/adaptive 视为开启，
+// 按 budget_tokens 估算到 OpenAI 风格推理强度（low/medium/high/max）。
+func parseAnthropicThinking(raw json.RawMessage) (bool, string) {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || t[0] != '{' {
+		return false, ""
+	}
+	var wire struct {
+		Type         string `json:"type"`
+		BudgetTokens int    `json:"budget_tokens"`
+	}
+	if err := json.Unmarshal(t, &wire); err != nil {
+		return false, ""
+	}
+	switch strings.ToLower(strings.TrimSpace(wire.Type)) {
+	case "enabled", "adaptive":
+		effort := "medium"
+		switch {
+		case wire.BudgetTokens >= 32000:
+			effort = "max"
+		case wire.BudgetTokens >= 12000:
+			effort = "high"
+		case wire.BudgetTokens > 0 && wire.BudgetTokens < 4000:
+			effort = "low"
+		}
+		return true, effort
+	default:
+		return false, ""
+	}
+}
+
 func parseAnthropicMessage(raw json.RawMessage) ([]model.Message, error) {
 	t := bytes.TrimSpace(raw)
 	if len(t) == 0 || t[0] != '{' {
@@ -178,6 +215,7 @@ func parseAnthropicMessage(raw json.RawMessage) ([]model.Message, error) {
 				Role:       model.RoleTool,
 				ToolCallID: block.ToolUseID,
 				Content:    parseAnthropicToolResultContent(block.Content),
+				IsError:    block.IsError,
 			})
 			continue
 		}

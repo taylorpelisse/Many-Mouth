@@ -87,38 +87,3 @@ func intValueAny(v any) int {
 	}
 	return 0
 }
-
-func int64ValueAny(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int:
-		return int64(n), true
-	case int64:
-		return n, true
-	case float64:
-		return int64(n), true
-	}
-	return 0, false
-}
-
-func mapSliceAny(v any) []map[string]any {
-	switch list := v.(type) {
-	case []map[string]any:
-		return list
-	case []any:
-		out := make([]map[string]any, 0, len(list))
-		for _, item := range list {
-			if m, ok := item.(map[string]any); ok {
-				out = append(out, m)
-			}
-		}
-		return out
-	}
-	return []map[string]any{}
-}
-
-func strAny(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return ""
-}

@@ -134,3 +134,36 @@ func TestOpenAIMaxTokensAndFingerprint(t *testing.T) {
 		t.Fatalf("error stream must not fake finish_reason=stop: %s", joined)
 	}
 }
+
+func TestAnthropicThinkingToolErrorAndResponsesStore(t *testing.T) {
+	body := `{"model":"m","max_tokens":100,"thinking":{"type":"enabled","budget_tokens":16000},"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"boom"}]}]}`
+	req, err := ParseAnthropicMessagesRequest(httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !req.Thinking || req.ReasoningEffort != "high" {
+		t.Fatalf("thinking=%v effort=%q", req.Thinking, req.ReasoningEffort)
+	}
+	if len(req.Messages) != 1 || req.Messages[0].Role != model.RoleTool || !req.Messages[0].IsError {
+		t.Fatalf("tool error not parsed: %+v", req.Messages)
+	}
+
+	enc := NewAnthropicStreamEncoder(Options{Model: "m", Thinking: true})
+	raw, _ := enc.Encode(model.ChatEvent{Type: model.EventReasoningDelta, Reasoning: "想"})
+	raw2, _ := enc.Encode(model.ChatEvent{Type: model.EventTextDelta, Text: "答"})
+	tail, _ := enc.Finish()
+	all := string(append(append(raw, raw2...), tail...))
+	if !strings.Contains(all, `"type":"thinking"`) || !strings.Contains(all, `"thinking_delta"`) {
+		t.Fatalf("missing thinking block: %s", all)
+	}
+
+	storeFalse := false
+	renc := NewResponsesStreamEncoder(Options{Model: "m", Store: &storeFalse})
+	r1, _ := renc.Encode(model.ChatEvent{Type: model.EventTextDelta, Text: "hi"})
+	r2, _ := renc.Encode(model.ChatEvent{Type: model.EventFinish, FinishReason: "length"})
+	r3, _ := renc.Finish()
+	rall := string(append(append(r1, r2...), r3...))
+	if !strings.Contains(rall, "event: response.incomplete") || !strings.Contains(rall, `"store":false`) {
+		t.Fatalf("unexpected responses stream: %s", rall)
+	}
+}

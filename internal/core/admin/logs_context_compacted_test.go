@@ -13,8 +13,16 @@ func TestAdminLogsReturnsContextCompacted(t *testing.T) {
 	db := adminTestDB(t)
 	a := &Admin{cfg: &config.Config{}, db: db}
 	now := time.Now().Unix()
-	if _, err := db.Write().Exec("INSERT INTO usage_events(request_id, model, prompt_tokens, context_window, context_compacted, status, created_at) VALUES(?,?,?,?,?,?,?)",
-		"req-cc-1", "ide-m1", 110983, 1000000, 1, 200, now); err != nil {
+	if _, err := db.Write().Exec("INSERT INTO usage_events(request_id, model, prompt_tokens, context_window, context_compacted, context_gateway_compacted, context_trimmed, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+		"req-cc-1", "ide-m1", 110983, 1000000, 1, 0, 0, 200, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Write().Exec("INSERT INTO usage_events(request_id, model, prompt_tokens, context_window, context_compacted, context_gateway_compacted, context_trimmed, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+		"req-cc-2", "ide-m1", 110983, 1000000, 1, 1, 0, 200, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Write().Exec("INSERT INTO usage_events(request_id, model, prompt_tokens, context_window, context_compacted, context_gateway_compacted, context_trimmed, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+		"req-cc-3", "ide-m1", 110983, 1000000, 0, 0, 1, 200, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Write().Exec("INSERT INTO usage_events(request_id, model, prompt_tokens, context_window, status, created_at) VALUES(?,?,?,?,?,?)",
@@ -34,19 +42,31 @@ func TestAdminLogsReturnsContextCompacted(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("json: %v", err)
 	}
+	want := map[string][3]bool{
+		"req-cc-0": {false, false, false},
+		"req-cc-1": {true, false, false},
+		"req-cc-2": {true, true, false},
+		"req-cc-3": {false, false, true},
+	}
 	seen := map[string]bool{}
 	for _, it := range body.Items {
 		rid, _ := it["request_id"].(string)
-		if rid == "req-cc-1" || rid == "req-cc-0" {
-			seen[rid] = true
-			got, _ := it["context_compacted"].(bool)
-			want := rid == "req-cc-1"
-			if got != want {
-				t.Fatalf("%s context_compacted=%v, want %v", rid, got, want)
-			}
+		exp, ok := want[rid]
+		if !ok {
+			continue
+		}
+		seen[rid] = true
+		compacted, _ := it["context_compacted"].(bool)
+		gateway, _ := it["context_gateway_compacted"].(bool)
+		trimmed, _ := it["context_trimmed"].(bool)
+		if compacted != exp[0] || gateway != exp[1] || trimmed != exp[2] {
+			t.Fatalf("%s = compacted %v / gateway %v / trimmed %v, want %v / %v / %v",
+				rid, compacted, gateway, trimmed, exp[0], exp[1], exp[2])
 		}
 	}
-	if !seen["req-cc-1"] || !seen["req-cc-0"] {
-		t.Fatalf("expected both log rows in response, seen=%v items=%d", seen, len(body.Items))
+	for rid := range want {
+		if !seen[rid] {
+			t.Fatalf("expected log row %s in response, seen=%v items=%d", rid, seen, len(body.Items))
+		}
 	}
 }

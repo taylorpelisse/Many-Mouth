@@ -663,8 +663,10 @@ func (a *Admin) handleLogs(w http.ResponseWriter, r *http.Request) {
 					"total_tokens":      asInt64(row["total_tokens"]), "status": asInt64(row["status"]),
 					"tools_used": asBool(row["tools_used"]), "tool_calls": asInt64(row["tool_calls"]),
 					"transport": asString(row["transport"]), "truncated": asBool(row["truncated"]),
-					"context_compacted": asBool(row["context_compacted"]),
-					"billing_type":      billingType, "charge_type": chargeType,
+					"context_compacted":         asBool(row["context_compacted"]),
+					"context_gateway_compacted": asBool(row["context_gateway_compacted"]),
+					"context_trimmed":           asBool(row["context_trimmed"]),
+					"billing_type":              billingType, "charge_type": chargeType,
 					"error_code": asString(row["error"]),
 				})
 			}
@@ -946,7 +948,7 @@ func (a *Admin) allCredits(ctx context.Context, refresh bool, poolID, accountID 
 			"balance": cached["balance"], "used_today": round4(usedToday),
 			"updated_at": asInt64(cached["updated_at"]), "expiring": expiring,
 			"refreshing": currentAccount != "" && currentAccount == rec.ID,
-			"ok": true, "message": "",
+			"ok":         true, "message": "",
 		})
 	}
 	available, usedToday := 0.0, 0.0

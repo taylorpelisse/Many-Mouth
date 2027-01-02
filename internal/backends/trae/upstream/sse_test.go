@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -52,26 +53,26 @@ func TestSSEReader(t *testing.T) {
 func TestTranslatorTextReasoningUsageFinish(t *testing.T) {
 	tr := &Translator{}
 	// output 思考阶段 -> reasoning_delta
-	evs := tr.Feed(SSEEvent{Name: "output", Data: `{"response":"先想","phase":"thinking"}`})
+	evs := tr.FeedEvent("output", map[string]any{"response": "先想", "phase": "thinking"})
 	if len(evs) != 1 || evs[0].Type != model.EventReasoningDelta || evs[0].Reasoning != "先想" {
 		t.Fatalf("thinking output = %+v", evs)
 	}
 	// output 正文 -> text_delta
-	evs = tr.Feed(SSEEvent{Name: "output", Data: `{"response":"你好"}`})
+	evs = tr.FeedEvent("output", map[string]any{"response": "你好"})
 	if len(evs) != 1 || evs[0].Type != model.EventTextDelta || evs[0].Text != "你好" {
 		t.Fatalf("text output = %+v", evs)
 	}
 	// text_delta / reasoning_delta
-	evs = tr.Feed(SSEEvent{Name: "text_delta", Data: `{"delta":"!"}`})
+	evs = tr.FeedEvent("text_delta", map[string]any{"delta": "!"})
 	if len(evs) != 1 || evs[0].Text != "!" {
 		t.Fatalf("text_delta = %+v", evs)
 	}
-	evs = tr.Feed(SSEEvent{Name: "reasoning_delta", Data: `{"delta":"再想"}`})
+	evs = tr.FeedEvent("reasoning_delta", map[string]any{"delta": "再想"})
 	if len(evs) != 1 || evs[0].Type != model.EventReasoningDelta || evs[0].Reasoning != "再想" {
 		t.Fatalf("reasoning_delta = %+v", evs)
 	}
 	// token_usage
-	evs = tr.Feed(SSEEvent{Name: "token_usage", Data: `{"usage":{"prompt_tokens":10,"completion_tokens":5}}`})
+	evs = tr.FeedEvent("token_usage", map[string]any{"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5}})
 	if len(evs) != 1 || evs[0].Type != model.EventUsage || evs[0].Usage == nil {
 		t.Fatalf("usage = %+v", evs)
 	}
@@ -79,20 +80,12 @@ func TestTranslatorTextReasoningUsageFinish(t *testing.T) {
 		t.Fatalf("usage values = %+v", evs[0].Usage)
 	}
 	// done -> finish length
-	evs = tr.Feed(SSEEvent{Name: "done", Data: `{"finish_reason":"max_tokens"}`})
+	evs = tr.FeedEvent("done", map[string]any{"finish_reason": "max_tokens"})
 	if len(evs) != 1 || evs[0].Type != model.EventFinish || evs[0].FinishReason != "length" {
 		t.Fatalf("finish = %+v", evs)
 	}
 	if !tr.sawDone {
 		t.Fatal("sawDone should be true")
-	}
-}
-
-func TestTranslatorDoneFromDataField(t *testing.T) {
-	tr := &Translator{}
-	evs := tr.Feed(SSEEvent{Data: `{"event":"done","finish_reason":"stop"}`})
-	if len(evs) != 1 || evs[0].Type != model.EventFinish || evs[0].FinishReason != "stop" {
-		t.Fatalf("done = %+v", evs)
 	}
 }
 
@@ -110,7 +103,11 @@ func TestTranslatorErrorClassification(t *testing.T) {
 	}
 	for _, tc := range cases {
 		tr := &Translator{}
-		evs := tr.Feed(SSEEvent{Name: "error", Data: tc.payload})
+		var data map[string]any
+		if err := json.Unmarshal([]byte(tc.payload), &data); err != nil {
+			t.Fatalf("payload %s: unmarshal: %v", tc.payload, err)
+		}
+		evs := tr.FeedEvent("error", data)
 		if len(evs) != 1 || evs[0].Type != model.EventError || evs[0].Err == nil {
 			t.Fatalf("payload %s: events = %+v", tc.payload, evs)
 		}

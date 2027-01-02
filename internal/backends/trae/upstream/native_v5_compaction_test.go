@@ -17,7 +17,7 @@ import (
 func runV5CompactionSSE(t *testing.T, cfg *config.Config, ep Endpoints, client *http.Client, turn *NativeTurn) []map[string]any {
 	t.Helper()
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
-	ch := V5Adapt(context.Background(), client, cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, nil, 0)
+	ch := V5AdaptFull(context.Background(), client, cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, nil, 0, V5AdaptOptions{})
 	var out []map[string]any
 	for ev := range ch {
 		out = append(out, ev)

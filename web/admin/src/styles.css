@@ -411,6 +411,16 @@ body.account-sorting * {
   cursor: grabbing !important;
 }
 
+/* 拖动排序时被拖起悬浮的那一行：不透明浅主题色底（卡片色垫底 + 主题色薄层，盖得住下面的行，也压过表行自带的 hover 透明底） */
+tr.account-row-dragging,
+tr.account-row-dragging:hover {
+  background-color: rgb(var(--color-card));
+  background-image: linear-gradient(
+    rgb(var(--color-accent) / 0.06),
+    rgb(var(--color-accent) / 0.06)
+  );
+}
+
 .skeleton {
   position: relative;
   overflow: hidden;

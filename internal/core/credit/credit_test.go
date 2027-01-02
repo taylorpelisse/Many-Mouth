@@ -109,3 +109,45 @@ func TestXhxModelPriceMultiplier(t *testing.T) {
 		t.Fatalf("m2 price = %v, want 0.5", got)
 	}
 }
+
+func TestSnapshotAvailableTxCalibrationGuard(t *testing.T) {
+	db := testCreditDB(t)
+	ctx := context.Background()
+
+	err := db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := DebitTx(ctx, tx, ProviderBuddy, "acc-unseeded", 10, "r1"); err != nil {
+			return err
+		}
+		avail, calibrated, err := SnapshotAvailableTx(ctx, tx, ProviderBuddy, "acc-unseeded")
+		if err != nil {
+			return err
+		}
+		if calibrated || avail >= 0 {
+			t.Fatalf("unseeded debit: avail=%v calibrated=%v, want calibrated=false and avail<0", avail, calibrated)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Sync(ctx, db, ProviderBuddy, "acc-seeded", 10, ""); err != nil {
+		t.Fatal(err)
+	}
+	err = db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := DebitTx(ctx, tx, ProviderBuddy, "acc-seeded", 12, "r2"); err != nil {
+			return err
+		}
+		avail, calibrated, err := SnapshotAvailableTx(ctx, tx, ProviderBuddy, "acc-seeded")
+		if err != nil {
+			return err
+		}
+		if !calibrated || avail > 0 {
+			t.Fatalf("calibrated debit: avail=%v calibrated=%v, want calibrated=true and avail<=0", avail, calibrated)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

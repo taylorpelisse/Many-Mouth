@@ -71,8 +71,13 @@ func TestV3HistoryHandshakeSyncAndQueryMissingSwitchesAccount(t *testing.T) {
 			mu.Lock()
 			idx := len(creates)
 			creates = append(creates, body)
+			missOnResume := queryMissing
 			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
+			if missOnResume && len(capturedStringList(body["history_id_list"])) > 0 {
+				_, _ = io.WriteString(w, "event: missing_history\ndata: {}\n\n")
+				return
+			}
 			fmt.Fprintf(w, "event: task_created\ndata: {\"task_id\":\"task-%d\",\"agent_run_id\":\"run-1\"}\n\n", idx+1)
 			_, _ = io.WriteString(w, "event: thought\ndata: {\"agent_type\":\"solo_agent\",\"agent_id\":\"solo_agent\",\"thought\":\"answer\"}\n\n")
 			_, _ = io.WriteString(w, "event: history\ndata: {\"agent_type\":\"solo_agent\",\"history_data\":{\"history_id\":\"h1-a\"}}\n\n")
@@ -135,7 +140,7 @@ func TestV3HistoryHandshakeSyncAndQueryMissingSwitchesAccount(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 查询无缺失 -> 正常续聊，带 history_id_list 且不带 message_origin。
+	// 不再预查 history_state：直接续聊，带 history_id_list 且不带 message_origin。
 	req2 := &model.ChatRequest{RequestID: "req-hs-2", ConversationID: convKey, Model: "ide-m1", Stream: true, Tools: tools,
 		Messages: []model.Message{
 			{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "first"}}},
@@ -148,9 +153,9 @@ func TestV3HistoryHandshakeSyncAndQueryMissingSwitchesAccount(t *testing.T) {
 	}
 	_ = drainTestStream(t, ctx, s2)
 	mu.Lock()
-	if len(queries) != 1 || strings.Join(capturedStringList(queries[0]["history_id_list"]), ",") != "h1-a,h1-b" {
+	if len(queries) != 0 {
 		mu.Unlock()
-		t.Fatalf("queries after turn2 = %+v", queries)
+		t.Fatalf("continuation must not pre-query query_history_state, got queries = %+v", queries)
 	}
 	if len(creates) != 2 || strings.Join(capturedStringList(creates[1]["history_id_list"]), ",") != "h1-a,h1-b" {
 		mu.Unlock()
@@ -162,7 +167,7 @@ func TestV3HistoryHandshakeSyncAndQueryMissingSwitchesAccount(t *testing.T) {
 	queryMissing = true
 	mu.Unlock()
 
-	// query 返回 missing -> 清会话并返回可换号错误（history_missing），不再同账号全量重放。
+	// 上游续聊返回 missing_history -> 清会话并返回可换号错误（history_missing），不在同账号全量重放。
 	req3 := &model.ChatRequest{RequestID: "req-hs-3", ConversationID: convKey, Model: "ide-m1", Stream: true, Tools: tools,
 		Messages: append(append([]model.Message{}, req2.Messages...), model.Message{Role: model.RoleAssistant, Content: []model.ContentPart{{Type: "text", Text: "answer"}}}, model.Message{Role: model.RoleUser, Content: []model.ContentPart{{Type: "text", Text: "third"}}})}
 	s3, err := p.OpenChat(ctx, req3, acct)
@@ -191,7 +196,13 @@ func TestV3HistoryHandshakeSyncAndQueryMissingSwitchesAccount(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(creates) != 2 {
-		t.Fatalf("query missing must not replay on the same account: creates = %d body=%#v", len(creates), creates)
+	if len(queries) != 0 {
+		t.Fatalf("must not query history state: queries = %+v", queries)
+	}
+	if len(creates) != 3 {
+		t.Fatalf("turn3 should attempt direct resume once and then stop without replay: creates = %d body=%#v", len(creates), creates)
+	}
+	if got := capturedStringList(creates[2]["history_id_list"]); len(got) == 0 {
+		t.Fatalf("turn3 attempt must be a resume with history_id_list, got %#v", creates[2])
 	}
 }

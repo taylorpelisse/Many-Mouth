@@ -3,6 +3,7 @@ package trae
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
@@ -56,12 +57,12 @@ func (s *v5RecoverStream) Next(ctx context.Context) (model.ChatEvent, error) {
 		kind := upstream.V5ErrorKind(errors.New(ev.Err.Message))
 		recoveries++
 		if recoveries > maxRecoveries {
-			return s.stopWithError(503, "context_unavailable", "native v5 context recovery limit reached")
+			return s.stopWithError(http.StatusServiceUnavailable, "context_unavailable", "native v5 context recovery limit reached")
 		}
 		switch kind {
 		case "busy":
 			if len(s.busyDelays) == 0 {
-				return s.stopWithError(503, "context_busy", ev.Err.Message)
+				return s.stopWithError(http.StatusServiceUnavailable, "context_busy", ev.Err.Message)
 			}
 			delay := s.busyDelays[0]
 			s.busyDelays = s.busyDelays[1:]
@@ -71,10 +72,10 @@ func (s *v5RecoverStream) Next(ctx context.Context) (model.ChatEvent, error) {
 			if s.reopenInner(false) {
 				continue
 			}
-			return s.stopWithError(503, "context_busy", ev.Err.Message)
+			return s.stopWithError(http.StatusServiceUnavailable, "context_busy", ev.Err.Message)
 		case "transient":
 			if len(s.transientDelays) == 0 {
-				return s.stopWithError(503, "context_unavailable", ev.Err.Message)
+				return s.stopWithError(http.StatusServiceUnavailable, "context_unavailable", ev.Err.Message)
 			}
 			delay := s.transientDelays[0]
 			s.transientDelays = s.transientDelays[1:]
@@ -84,10 +85,10 @@ func (s *v5RecoverStream) Next(ctx context.Context) (model.ChatEvent, error) {
 			if s.reopenInner(false) {
 				continue
 			}
-			return s.stopWithError(503, "context_unavailable", ev.Err.Message)
+			return s.stopWithError(http.StatusServiceUnavailable, "context_unavailable", ev.Err.Message)
 		case "rebuild":
 			if s.rebuildsLeft <= 0 {
-				return s.stopWithError(503, "context_unavailable", ev.Err.Message)
+				return s.stopWithError(http.StatusServiceUnavailable, "context_unavailable", ev.Err.Message)
 			}
 			s.rebuildsLeft--
 			failedConvID := ""
@@ -98,7 +99,7 @@ func (s *v5RecoverStream) Next(ctx context.Context) (model.ChatEvent, error) {
 			if s.reopenInner(true) {
 				continue
 			}
-			return s.stopWithError(503, "context_unavailable", ev.Err.Message)
+			return s.stopWithError(http.StatusServiceUnavailable, "context_unavailable", ev.Err.Message)
 		default:
 			if s.fullFallback != nil {
 				if fb, ferr := s.fullFallback(); ferr == nil && fb != nil {

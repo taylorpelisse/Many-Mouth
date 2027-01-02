@@ -70,3 +70,66 @@ func TestXhxCreditExhaustedByText(t *testing.T) {
 		t.Fatalf("credit snapshot = %+v (%v), want available 0", snap, err)
 	}
 }
+
+func TestXhxSnapshotCreditExhaustedMarkAndIdempotent(t *testing.T) {
+	db, cfg := adminTestStore(t)
+	p := New(cfg, db).(*Provider)
+	ctx := context.Background()
+	if err := p.store.saveAccount(ctx, &Account{AccountID: "u-snap1", Nickname: "快照1", AccessToken: "tok-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := credit.Sync(ctx, db, credit.ProviderXhx, "u-snap1", 50, ""); err != nil {
+		t.Fatal(err)
+	}
+	p.MarkSnapshotCreditExhausted(ctx, "u-snap1")
+	acc, err := p.store.getAccount(ctx, "u-snap1")
+	if err != nil || acc == nil || !acc.Disabled {
+		t.Fatalf("account not disabled: %+v err=%v", acc, err)
+	}
+	if !p.quotaDisabled("u-snap1") {
+		t.Fatal("quotaDisabled false after snapshot exhausted mark")
+	}
+	cd1 := p.statFor("u-snap1").cooldownUntil
+	time.Sleep(5 * time.Millisecond)
+	p.MarkSnapshotCreditExhausted(ctx, "u-snap1")
+	if cd2 := p.statFor("u-snap1").cooldownUntil; cd2 != cd1 {
+		t.Fatalf("cooldown extended on repeat mark: %v -> %v", cd1, cd2)
+	}
+	if snap, _ := credit.Snapshot(ctx, db, credit.ProviderXhx, "u-snap1"); snap == nil || snap.Available != 0 {
+		t.Fatalf("snapshot available not zeroed: %+v", snap)
+	}
+
+	// 手动停用（无积分耗尽硬冷却）不被覆盖。
+	if err := p.store.saveAccount(ctx, &Account{AccountID: "u-manual", AccessToken: "tok-m"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.store.setDisabled(ctx, "u-manual", true); err != nil {
+		t.Fatal(err)
+	}
+	p.MarkSnapshotCreditExhausted(ctx, "u-manual")
+	if p.quotaDisabled("u-manual") {
+		t.Fatal("manual disabled account was turned into quota cooldown")
+	}
+}
+
+func TestXhxApplyUsageBillingCrossesToZeroDisables(t *testing.T) {
+	db, cfg := adminTestStore(t)
+	ctx := context.Background()
+	p := New(cfg, db).(*Provider)
+	if err := p.store.saveAccount(ctx, &Account{AccountID: "u-snap2", AccessToken: "tok-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := credit.Sync(ctx, db, credit.ProviderXhx, "u-snap2", 5, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Write().Exec(`INSERT INTO usage_events(request_id,provider,account_id,model,endpoint,status,prompt_tokens,completion_tokens,total_tokens,cached_tokens,credits,billing_type,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"req-xhx-zero", "xhx", "u-snap2", "m1", "/v1/chat/completions", 200, 1000, 100, 1100, 0, 0, "unknown", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if !p.applyUsageBilling(ctx, "req-xhx-zero", 8, false) {
+		t.Fatal("applyUsageBilling returned false")
+	}
+	if !p.quotaDisabled("u-snap2") {
+		t.Fatal("account not quota-disabled after snapshot debited to <=0")
+	}
+}

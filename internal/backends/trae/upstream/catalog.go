@@ -324,26 +324,6 @@ func (t *DynamicTransport) ResponseHeaderTimeout() time.Duration {
 	return t.tr.ResponseHeaderTimeout
 }
 
-func walkModels(node any, visit func(map[string]any)) {
-	switch v := node.(type) {
-	case map[string]any:
-		if list, ok := v["models"].([]any); ok {
-			for _, item := range list {
-				if m, ok := item.(map[string]any); ok {
-					visit(m)
-				}
-			}
-		}
-		for _, child := range v {
-			walkModels(child, visit)
-		}
-	case []any:
-		for _, child := range v {
-			walkModels(child, visit)
-		}
-	}
-}
-
 // IDEDetailParam 调用 get_detail_param 拉取指定功能的配置行（原始 JSON）。
 func IDEDetailParam(ctx context.Context, client *http.Client, ep Endpoints, token, userID string, device account.DeviceProfile, function string) (json.RawMessage, error) {
 	if client == nil {
@@ -377,46 +357,6 @@ func IDEDetailParam(ctx context.Context, client *http.Client, ep Endpoints, toke
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode >= http.StatusBadRequest {
 		return nil, fmt.Errorf("ide detail param HTTP %d: %s", resp.StatusCode, truncateBytes(data, 300))
-	}
-	return json.RawMessage(data), nil
-}
-
-const IDEConnectPath = "/api/ide/v1/connect"
-
-// IDEConnectParams 构造 /api/ide/v1/connect 参数。
-// 官方 authorized_services 取值格式未证实：仅在配置 TRAE_AUTHORIZED_SERVICES 时携带，未配置保持兼容。
-func IDEConnectParams(params map[string]any) map[string]any {
-	out := map[string]any{}
-	for k, v := range params {
-		out[k] = v
-	}
-	if services := config.TraeAuthorizedServices(); services != "" {
-		out["authorized_services"] = services
-	}
-	return out
-}
-
-// IDEConnect 调用 /api/ide/v1/connect 预建会话并声明授权的服务。
-func IDEConnect(ctx context.Context, client *http.Client, ep Endpoints, token, userID string, device account.DeviceProfile, params map[string]any) (json.RawMessage, error) {
-	if client == nil {
-		client = newHTTPClient()
-	}
-	raw, _ := json.Marshal(IDEConnectParams(params))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.ModelGateway+IDEConnectPath, bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range IDEHeaders(ep, token, userID, device, "chat_v3", "", "") {
-		req.Header.Set(k, v)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, fmt.Errorf("ide connect HTTP %d: %s", resp.StatusCode, truncateBytes(data, 300))
 	}
 	return json.RawMessage(data), nil
 }

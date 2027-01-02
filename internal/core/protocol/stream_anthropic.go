@@ -30,6 +30,7 @@ type anthropicStreamEncoder struct {
 	maxTokens        int
 	outputTokens     int
 	truncated        bool
+	thinking         bool
 }
 
 func newAnthropicStreamEncoder(opts Options) StreamEncoder {
@@ -44,6 +45,7 @@ func newAnthropicStreamEncoder(opts Options) StreamEncoder {
 		toolDone:     make(map[int]bool),
 		closedTools:  make(map[int]bool),
 		maxTokens:    opts.MaxTokens,
+		thinking:     opts.Thinking,
 	}
 }
 
@@ -115,13 +117,22 @@ func (e *anthropicStreamEncoder) feedText(text string) ([]byte, error) {
 	}
 	// 上游不读 max_tokens，这里按估算截断下游可见内容。
 	if e.maxTokens > 0 {
-		if e.outputTokens >= e.maxTokens {
+		remaining := e.maxTokens - e.outputTokens
+		if remaining <= 0 {
 			e.truncated = true
 			return nil, nil
 		}
+		clippedText, clipped := TruncateToTokens(text, remaining)
+		if clipped {
+			e.truncated = true
+		}
+		if clippedText == "" {
+			return nil, nil
+		}
+		text = clippedText
 		e.outputTokens += EstimateTextTokens(text)
 		if e.outputTokens > e.maxTokens {
-			e.truncated = true
+			e.outputTokens = e.maxTokens
 		}
 	}
 	flushed, err := e.flushTools(true)
@@ -137,6 +148,47 @@ func (e *anthropicStreamEncoder) feedText(text string) ([]byte, error) {
 		"type":  "content_block_delta",
 		"index": e.openIndex,
 		"delta": map[string]any{"type": "text_delta", "text": text},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append(out, delta...), nil
+}
+
+// feedReasoning 在客户端开启 thinking 时把推理增量按 thinking 块下发；
+// 上游无 thinking 签名，signature 留空。
+func (e *anthropicStreamEncoder) feedReasoning(text string) ([]byte, error) {
+	if text == "" || !e.thinking {
+		return nil, nil
+	}
+	var out []byte
+	if e.openKind != "thinking" {
+		closed, err := e.closeBlock()
+		if err != nil {
+			return nil, err
+		}
+		e.blockIndex++
+		e.openIndex = e.blockIndex
+		e.openKind = "thinking"
+		start, err := sseEventBytes("content_block_start", map[string]any{
+			"type":  "content_block_start",
+			"index": e.openIndex,
+			"content_block": map[string]any{
+				"type":      "thinking",
+				"thinking":  "",
+				"signature": "",
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, closed...)
+		out = append(out, start...)
+	}
+	delta, err := sseEventBytes("content_block_delta", map[string]any{
+		"type":  "content_block_delta",
+		"index": e.openIndex,
+		"delta": map[string]any{"type": "thinking_delta", "thinking": text},
 	})
 	if err != nil {
 		return nil, err
@@ -273,7 +325,7 @@ func (e *anthropicStreamEncoder) Encode(ev model.ChatEvent) ([]byte, error) {
 		body, err = sseEventBytes("error", map[string]any{
 			"type": "error",
 			"error": map[string]any{
-				"type":    "api_error",
+				"type":    anthropicErrorType(ev.Err),
 				"message": message,
 			},
 		})
@@ -292,7 +344,10 @@ func (e *anthropicStreamEncoder) Encode(ev model.ChatEvent) ([]byte, error) {
 	case model.EventToolCallDelta, model.EventToolCallDone:
 		body, err = e.feedTool(ev.ToolCall)
 	case model.EventReasoningDelta:
-		// 上游无 thinking 签名，Anthropic 侧不下发 thinking 块。
+		// 客户端开启 thinking 时按 thinking 块下发；否则忽略（网关自身的合成提示也不下发）。
+		if !ev.Synthetic {
+			body, err = e.feedReasoning(ev.Reasoning)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -399,7 +454,7 @@ func anthropicUsageMap(u *model.Usage) map[string]any {
 	if cached > prompt {
 		cached = prompt
 	}
-	inputTokens := prompt - cached
+	inputTokens := prompt - cached - cacheCreation
 	if inputTokens < 0 {
 		inputTokens = 0
 	}

@@ -210,6 +210,26 @@ func Debit(ctx context.Context, db *store.DB, provider, accountID string, amount
 	})
 }
 
+// SnapshotAvailableTx 在事务内读取快照可用余额及是否已做过上游校准（synced_at > 0）。
+// 未经上游校准的本地扣减占位行（synced_at = 0）calibrated 返回 false，不应据此判定积分耗尽。
+func SnapshotAvailableTx(ctx context.Context, tx *sql.Tx, provider, accountID string) (available float64, calibrated bool, err error) {
+	if tx == nil || strings.TrimSpace(accountID) == "" {
+		return 0, false, nil
+	}
+	provider = NormalizeProvider(provider)
+	var syncedAt int64
+	err = tx.QueryRowContext(ctx,
+		"SELECT available, synced_at FROM credit_snapshots WHERE provider = ? AND account_id = ?",
+		provider, strings.TrimSpace(accountID)).Scan(&available, &syncedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return available, syncedAt > 0, nil
+}
+
 // DebitTx 在调用方事务内扣减本地快照、写支出流水，并同步旧 credit_balance.spent（Trae）。
 // 调用方应传入增量 credits（走差额逻辑，重复回灌不会重复扣减）。
 func DebitTx(ctx context.Context, tx *sql.Tx, provider, accountID string, amount float64, requestID string) error {

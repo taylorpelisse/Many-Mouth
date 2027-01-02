@@ -17,7 +17,7 @@ func TestMergeUndeclaredCommitPendingClosesMixedCalls(t *testing.T) {
 	contents := map[string]string{"call_client": "ok"}
 	failed := map[string]bool{}
 
-	commitPending := mergeUndeclaredCommitPending(session, matched, contents, failed)
+	commitPending := mergeUndeclaredCommitPendingFor(session, matched, contents, failed, nil, nil)
 	if len(commitPending) != 2 {
 		t.Fatalf("expected 2 pending items in commit, got %d", len(commitPending))
 	}

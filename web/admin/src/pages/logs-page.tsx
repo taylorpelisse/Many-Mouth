@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Ellipsis, RefreshCw, Trash2, X } from "lucide-react";
+import { Check, CircleAlert, Ellipsis, RefreshCw, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { apiDelete, apiGet, errorMessage, queryString } from "../lib/api";
 import { useProviderFilter, type ProviderFilterValue } from "../lib/provider-context";
@@ -79,6 +79,32 @@ function cacheRate(log: AdminLog): { rate: number; estimated: boolean } | null {
   };
 }
 
+type ContextMark = { tone: "success" | "warning"; label: string; icon: boolean };
+
+// 上下文状态三态：裁切优先（黄），其次压缩按来源区分上游压缩/网关压缩（绿）；旧日志只有 context_compacted 时按上游压缩。
+function contextMark(log: AdminLog): ContextMark | null {
+  if (log.context_trimmed) {
+    return { tone: "warning", label: "请求体限制裁切（网关裁切）", icon: true };
+  }
+  if (log.context_compacted) {
+    return {
+      tone: "success",
+      label: log.context_gateway_compacted
+        ? "上下文已压缩（网关压缩）"
+        : "上下文已被压缩（上游压缩）",
+      icon: true,
+    };
+  }
+  return null;
+}
+
+function contextMarkClass(mark: ContextMark | null): string | undefined {
+  if (!mark) return undefined;
+  return mark.tone === "warning"
+    ? "font-medium text-warning"
+    : "font-medium text-success";
+}
+
 function logTime(seconds: number): string {
   if (!seconds) return "—";
   const date = new Date(seconds * 1000);
@@ -99,6 +125,7 @@ const LogRow = memo(function LogRow({
   showNativeTools: boolean;
   onSelect: (log: AdminLog) => void;
 }) {
+  const mark = contextMark(log);
   return (
     <TableRow>
       <TableCell className="text-center text-xs text-muted">{logTime(log.time)}</TableCell>
@@ -137,14 +164,25 @@ const LogRow = memo(function LogRow({
         })()}
       </TableCell>
       <TableCell className="text-center text-xs">
-        <Hint label={log.context_compacted ? "已压缩上下文（用量已透传）" : undefined}>
-          <span
-            className={cn(log.context_compacted && "font-medium text-success")}
-          >
-            {formatTokenCount(log.prompt_tokens)}
+        <Hint label={mark?.label}>
+          <span className="inline-flex items-center justify-center gap-1 align-middle whitespace-nowrap">
+            <span
+              className={cn(
+                "inline-flex items-center gap-1",
+                contextMarkClass(mark),
+              )}
+            >
+              {mark?.icon ? (
+                <CircleAlert
+                  className="h-3.5 w-3.5 shrink-0"
+                  aria-label={mark.label}
+                />
+              ) : null}
+              {formatTokenCount(log.prompt_tokens)}
+            </span>
+            <span>/ {formatTokenCount(log.completion_tokens)}</span>
           </span>
-        </Hint>{" "}
-        / {formatTokenCount(log.completion_tokens)}
+        </Hint>
       </TableCell>
       {showNativeTools ? (
         <TableCell className="text-center">
@@ -212,6 +250,7 @@ function TraeLogsPage() {
   const [selectedLog, setSelectedLog] = useState<AdminLog | null>(null);
   // 只有 Trae 区分原生工具/文本桥通道；小浣熊与 Buddy 不展示该列。
   const showNativeTools = logProvider === "trae";
+  const selectedLogMark = selectedLog ? contextMark(selectedLog) : null;
   const columns = useMemo(
     () =>
       showNativeTools
@@ -494,17 +533,22 @@ function TraeLogsPage() {
                   ["思考等级", selectedLog.reasoning_effort || "—"],
                   [
                     "上下文",
-                    <Hint
-                      label={
-                        selectedLog.context_compacted
-                          ? "已压缩上下文（用量已透传）"
-                          : undefined
-                      }
-                    >
-                      <span
-                        className={cn(selectedLog.context_compacted && "font-medium text-success")}
-                      >
-                        {formatTokenCount(selectedLog.prompt_tokens)}
+                    <Hint label={selectedLogMark?.label}>
+                      <span className="inline-flex items-center gap-1 align-middle whitespace-nowrap">
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1",
+                            contextMarkClass(selectedLogMark),
+                          )}
+                        >
+                          {selectedLogMark?.icon ? (
+                            <CircleAlert
+                              className="h-3.5 w-3.5 shrink-0"
+                              aria-label={selectedLogMark.label}
+                            />
+                          ) : null}
+                          {formatTokenCount(selectedLog.prompt_tokens)}
+                        </span>
                         {selectedLog.context_window
                           ? ` / ${formatContext(selectedLog.context_window)}`
                           : ""}

@@ -140,9 +140,11 @@ const MODEL_RESPONSE_KEYS = [
 const BOOLEAN_KEYS = [
   "native_v5",
   "native_continuation",
+  "native_multi_model_continuation",
   "reasoning_as_content",
   "prewarm_catalogs",
   "prefer_expiring_credits",
+  "native_summary_parallel",
 ] as const;
 
 // Trae 面板里的数字输入字段：清空或非法值不提交，避免后端收到 NaN 或空串。
@@ -165,6 +167,7 @@ const TRAE_NUMERIC_KEYS = [
   "account_rotation_idle_seconds",
   "native_interval",
   "native_retries",
+  "native_summary_parallel_workers",
   "conversation_affinity_ttl",
   "native_history_ttl",
   "stream_heartbeat",
@@ -313,6 +316,68 @@ type BuddySettingsData = {
   settings?: Record<string, unknown>;
   native?: Record<string, unknown>;
 };
+
+function ParallelWorkersDialog({
+  open,
+  onOpenChange,
+  value,
+  onSave,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  value: unknown;
+  onSave: (value: number) => void;
+}) {
+  const current = typeof value === "number" && Number.isFinite(value) ? value : 3;
+  const [draft, setDraft] = useState(String(current));
+  useEffect(() => {
+    if (open) setDraft(String(current));
+  }, [open, current]);
+  const parsed = Number.parseInt(draft, 10);
+  const valid = Number.isFinite(parsed) && parsed >= 2 && parsed <= 10;
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>分段压缩并行数</DialogTitle>
+          <DialogDescription>
+            开启「分段压缩并行」时同时压缩的块数，最小 2、最大 10，默认 3。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="parallel-workers">并行数</Label>
+          <Input
+            id="parallel-workers"
+            inputMode="numeric"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value.replace(/[^\d]/g, ""))}
+            placeholder="3"
+          />
+          {valid ? (
+            <p className="text-xs text-muted">当前：{current}</p>
+          ) : (
+            <p className="text-xs text-danger">请输入 2 ~ 10 之间的整数</p>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            取消
+          </Button>
+          <Button
+            disabled={!valid}
+            onClick={() => {
+              if (!valid) return;
+              onSave(parsed);
+              onOpenChange(false);
+            }}
+          >
+            保存
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 const CACHED_INFER_PRECISION_OPTIONS = [
   { value: "high", label: "高精度（5 位小数积分）" },
@@ -863,13 +928,16 @@ type TraeSettingsPanelProps = {
 
 const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange }: TraeSettingsPanelProps) {
   const queryClient = useQueryClient();
-  const [values, setValues] = useState<Record<string, unknown>>({});
+  const [values, setValues] = useState<Record<string, unknown>>({
+    native_multi_model_continuation: true,
+  });
   const timers = useRef<Record<string, number>>({});
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [passwordPending, setPasswordPending] = useState(false);
   const [job, setJob] = useState<UpdateJob | null>(null);
   const [githubTokenOpen, setGithubTokenOpen] = useState(false);
+  const [parallelWorkersOpen, setParallelWorkersOpen] = useState(false);
   const [traeSub, setTraeSub] = useState<TraeSubTab>("upstream");
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const jobActive = isActiveJob(job);
@@ -1628,12 +1696,29 @@ const TraeSettingsPanel = memo(function TraeSettingsPanel({ tab, onSavingChange 
                   key={key}
                   label={BOOLEAN_LABELS[key]}
                   hint={BOOLEAN_HINTS[key]}
-                  checked={Boolean(values[key])}
+                  action={
+                    key === "native_summary_parallel" ? (
+                      <IconAction label="设置并行数" onClick={() => setParallelWorkersOpen(true)}>
+                        <Settings2 className="h-3.5 w-3.5" />
+                      </IconAction>
+                    ) : undefined
+                  }
+                  checked={
+                    key === "native_multi_model_continuation"
+                      ? values[key] !== false
+                      : Boolean(values[key])
+                  }
                   onChange={field(key)}
                 />
               ))}
             </div>
           </SectionCard>
+          <ParallelWorkersDialog
+            open={parallelWorkersOpen}
+            onOpenChange={setParallelWorkersOpen}
+            value={values.native_summary_parallel_workers}
+            onSave={field("native_summary_parallel_workers")}
+          />
           </>
           ) : null}
 
@@ -2392,6 +2477,8 @@ const BOOLEAN_LABELS: Record<string, string> = {
   models_merge_channels: "合并所有通道模型",
   native_v5: "V5上游通道",
   native_continuation: "服务端续聊",
+  native_multi_model_continuation: "多模型续聊",
+  native_summary_parallel: "分段压缩并行",
   prewarm_catalogs: "模型目录预热",
   stream_heartbeat_failover: "间隔心跳保活",
   stream_smooth: "流式输出平滑",
@@ -2405,7 +2492,9 @@ const BOOLEAN_HINTS: Record<string, string> = {
   models_list_agent: "关闭后 /v1/models 不返回 agent- 前缀的模型；手写 agent- 仍可调用",
   models_merge_channels: "共有模型合并为 trae- 前缀（固定走 IDE），独有保留 ide- / solo-；手写前缀仍可调用",
   native_v5: "默认关闭（V5 通道不稳定）；开启后优先走 V5，建流失败回退 V3，超长直接报错；agent- 固定走 V3",
-  native_continuation: "V3/V5 续用上一轮服务端历史，只发本轮新消息；匹配不上或缺失历史时回退全量重放。关闭后同一会话改按「会话空闲换号时长」换号（旧规则）",
+  native_continuation: "只发新消息续用服务端历史，续不上回退全量重放；关闭后按空闲时长换号",
+  native_multi_model_continuation: "开启后切换模型保留服务端上下文，关闭后切换模型重新全量重放",
+  native_summary_parallel: "开启后分段压缩按点左边按钮设置的并行数并发执行；关闭后按顺序逐个压缩（默认）",
   prewarm_catalogs: "启动时若模型目录缺失或过期，后台自动拉取一次（重启生效）",
   stream_heartbeat_failover: "换号等待时发送心跳，避免客户端超时",
   stream_smooth: "流式分片匀速下发，首字即发、结束前排空",
@@ -2718,6 +2807,7 @@ const ToggleRow = memo(function ToggleRow({
   onChange,
   disabled = false,
   locked = false,
+  action,
 }: {
   label: string;
   hint: string;
@@ -2725,6 +2815,7 @@ const ToggleRow = memo(function ToggleRow({
   onChange: (checked: boolean) => void;
   disabled?: boolean;
   locked?: boolean;
+  action?: React.ReactNode;
 }) {
   return (
     <div
@@ -2737,12 +2828,15 @@ const ToggleRow = memo(function ToggleRow({
         <p className={cn("text-13", disabled && !locked ? "text-muted" : "text-ink")}>{label}</p>
         <p className="mt-0.5 text-xs text-muted">{hint}</p>
       </div>
-      <Switch
-        checked={checked}
-        onCheckedChange={onChange}
-        disabled={disabled}
-        aria-disabled={disabled}
-      />
+      <div className="flex shrink-0 items-center gap-1.5">
+        {action}
+        <Switch
+          checked={checked}
+          onCheckedChange={onChange}
+          disabled={disabled}
+          aria-disabled={disabled}
+        />
+      </div>
     </div>
   );
 });

@@ -6,12 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/many-mouth/many-mouth/internal/core/model"
 )
+
+var attachmentBlockTypes = []string{"file", "input_file", "document", "attachment", "video_url", "video", "input_video"}
 
 // marshalCompactString 序列化为紧凑 JSON 字符串，避免 json.Marshal + string() 的双份拷贝。
 func marshalCompactString(v any) string {
@@ -31,8 +34,9 @@ func nativeTextOfPart(part model.ContentPart) string {
 	case "image_url", "input_image", "image":
 		return ""
 	}
-	if isAttachmentBlockType(typ) {
-		return AttachmentText(part, AttachmentTextLimit)
+	// 附件/视频等上游协议承载不了的块原样丢弃，不生成任何占位文本。
+	if slices.Contains(attachmentBlockTypes, typ) {
+		return ""
 	}
 	if part.Text != "" {
 		return part.Text
@@ -204,11 +208,6 @@ func textWithImageRefs(parts []model.ContentPart, refs []ImageRef, cursor *int) 
 // 便于调用方先用 NativeBlocksMetrics 计算规模再决定截断额度。
 func RenderMessageBlocks(messages []model.Message, imageRefs []ImageRef, attachedImageIndex int) []string {
 	return renderNativeBlocks(messages, imageRefs, attachedImageIndex)
-}
-
-// RenderMessages 把统一消息渲染成原生通道使用的纯文本对话记录。
-func RenderMessages(messages []model.Message, limit int, imageRefs []ImageRef, attachedImageIndex int) string {
-	return JoinNativeBlocks(renderNativeBlocks(messages, imageRefs, attachedImageIndex), limit)
 }
 
 func renderNativeBlocks(messages []model.Message, imageRefs []ImageRef, attachedImageIndex int) []string {
@@ -714,38 +713,6 @@ func HasFollowupInstruction(session *NativeSession, messages []model.Message, ba
 	return false
 }
 
-// FollowupUserMessages 返回工具结果之后追加的用户消息；遇到其他角色返回 nil。
-func FollowupUserMessages(session *NativeSession, messages []model.Message) []model.Message {
-	if session == nil || len(session.Pending) == 0 {
-		return nil
-	}
-	pendingIDs := map[string]bool{}
-	for _, item := range session.Pending {
-		pendingIDs[strValue(item["id"])] = true
-	}
-	seenTool := false
-	var tail []model.Message
-	for _, msg := range messages {
-		role := strings.ToLower(string(msg.Role))
-		if role == "tool" {
-			if pendingIDs[msg.ToolCallID] {
-				seenTool = true
-			}
-			continue
-		}
-		if !seenTool {
-			continue
-		}
-		if role != "user" {
-			return nil
-		}
-		if messageHasPayload(msg) {
-			tail = append(tail, msg)
-		}
-	}
-	return tail
-}
-
 // StateIsFresh 判断会话状态是否还在 TTL 内。
 func StateIsFresh(session *NativeSession, ttl int64) bool {
 	if session == nil || ttl <= 0 {
@@ -803,9 +770,4 @@ func NativeToolsForRequest(tools []model.Tool, toolChoice *model.ToolChoice, use
 		entries = append(entries, ReadToolResultEntry())
 	}
 	return entries, backMap
-}
-
-// ToolPayloadWithChoices 支持字符串 tool_choice 形式。
-func NativeToolsForRequestChoice(tools []model.Tool, toolChoice *model.ToolChoice, useV5, hasImages bool) ([]map[string]any, map[string]string) {
-	return NativeToolsForRequest(tools, toolChoice, useV5, hasImages)
 }

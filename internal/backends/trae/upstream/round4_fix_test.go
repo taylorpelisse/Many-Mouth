@@ -350,7 +350,7 @@ func TestV5AdaptCleansRequestIDRegistry(t *testing.T) {
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-clean", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
-	ch := V5Adapt(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, map[string]string{}, 0)
+	ch := V5AdaptFull(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, map[string]string{}, 0, V5AdaptOptions{})
 	for range ch {
 	}
 	count := 0

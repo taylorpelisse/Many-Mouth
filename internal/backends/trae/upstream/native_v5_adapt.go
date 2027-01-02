@@ -23,11 +23,6 @@ type V5AdaptOptions struct {
 	InternalTools map[string]bool
 }
 
-// V5Adapt 运行 V5 一轮 generate 流并把事件适配成翻译层事件。
-func V5Adapt(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, turn *NativeTurn, body map[string]any, backMap map[string]string, retries int) <-chan map[string]any {
-	return V5AdaptFull(ctx, client, cfg, ep, token, userID, device, turn, body, backMap, retries, V5AdaptOptions{})
-}
-
 type v5CallState struct {
 	Index      int
 	ID         string
@@ -289,7 +284,7 @@ func v5ErrorEvent(err error, emitted bool) map[string]any {
 	return map[string]any{"event": "error", "data": data}
 }
 
-// V5AdaptFull 同 V5Adapt，额外支持网关内部工具自动代答。
+// V5AdaptFull 把 V5 原生事件流适配为对外事件，并支持网关内部工具自动代答。
 func V5AdaptFull(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, turn *NativeTurn, body map[string]any, backMap map[string]string, retries int, opts V5AdaptOptions) <-chan map[string]any {
 	out := make(chan map[string]any, 16)
 	ctx, scopeKey := withNativeRequestScope(ctx)

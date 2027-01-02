@@ -77,24 +77,6 @@ func TestTranslatorQueueContinueAndContentFiltered(t *testing.T) {
 	}
 }
 
-func TestBuildToolPromptFunctionChoiceAndParallel(t *testing.T) {
-	tools := []model.Tool{{Type: "function", Function: model.ToolFunctionDefinition{
-		Name: "Read", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
-	}}}
-	parallel := false
-	prompt := BuildToolPromptWithName(tools, "function", "Read", &parallel)
-	if !strings.Contains(prompt, "Tool choice requires the client tool named Read.") {
-		t.Fatalf("missing function name hint: %s", prompt)
-	}
-	if !strings.Contains(prompt, "Request at most one tool per turn.") {
-		t.Fatalf("missing parallel hint: %s", prompt)
-	}
-	prompt = BuildToolPromptWithName(tools, "function", "Read", nil)
-	if strings.Contains(prompt, "Request at most one tool per turn.") {
-		t.Fatalf("nil parallel_tool_calls must not restrict tools: %s", prompt)
-	}
-}
-
 func TestStreamCallParamsClosesOpenFieldQuote(t *testing.T) {
 	tr := &Translator{StreamToolArgs: true, ToolSchemas: map[string]map[string]any{
 		"f": {"properties": map[string]any{
@@ -222,13 +204,6 @@ func TestNativeBlocksMetricsMatchJoined(t *testing.T) {
 	if chars != utf8.RuneCountInString(joined) || bytesLen != len(joined) {
 		t.Fatalf("metrics chars=%d bytes=%d, want %d/%d", chars, bytesLen, utf8.RuneCountInString(joined), len(joined))
 	}
-	for _, limit := range []int{0, 60, 128, 512} {
-		want := RenderMessages(messages, limit, nil, -1)
-		got := JoinNativeBlocks(blocks, limit)
-		if got != want {
-			t.Fatalf("limit %d mismatch: got %q want %q", limit, got, want)
-		}
-	}
 }
 
 func decodeNativeBody(t *testing.T, encrypted, pin []byte, at int64) []byte {
@@ -262,16 +237,6 @@ func TestEncryptNativeBodyReuseRoundTrip(t *testing.T) {
 	pin := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	at := int64(1766400000)
 	plain := []byte(strings.Repeat("测试native-body-", 200))
-	enc, err := EncryptNativeBody(plain, pin, at)
-	if err != nil {
-		t.Fatalf("EncryptNativeBody: %v", err)
-	}
-	if got := decodeNativeBody(t, enc, pin, at); string(got) != string(plain) {
-		t.Fatal("EncryptNativeBody roundtrip mismatch")
-	}
-	if len(enc) != base64.StdEncoding.EncodedLen(12+len(plain)+16) {
-		t.Fatalf("encrypted length = %d", len(enc))
-	}
 	buf := make([]byte, len(plain), len(plain)+64)
 	copy(buf, plain)
 	reused, err := encryptNativeBodyReuse(buf, pin, at)

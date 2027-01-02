@@ -127,6 +127,10 @@ export type AdminLog = {
   reasoning_effort: string;
   context_window: number | null;
   context_compacted?: boolean;
+  /** 压缩由网关自身完成（本地折叠/模型总结），而非上游服务端压缩 */
+  context_gateway_compacted?: boolean;
+  /** 网关侧因请求体预算裁切了重放内容 */
+  context_trimmed?: boolean;
   first_token_ms: number;
   total_ms: number;
   credits: number | null;

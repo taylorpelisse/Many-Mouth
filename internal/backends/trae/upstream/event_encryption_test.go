@@ -81,12 +81,6 @@ func TestDecryptEncryptedHistoryAndModelExtraConfig(t *testing.T) {
 	if _, err := DecryptEncryptedHistory(map[string]any{"encrypted_content": encoded}); err == nil {
 		t.Fatal("expected missing version error")
 	}
-	extraPlain := []byte(`{"reasoning":true}`)
-	extraEncoded := encryptEventContentForTest(t, extraPlain, nonce)
-	extra, err := DecryptModelExtraConfig(extraEncoded)
-	if err != nil || extra["reasoning"] != true {
-		t.Fatalf("extra = %#v err=%v", extra, err)
-	}
 }
 
 func TestV5AdaptEncryptedHistoryPassthrough(t *testing.T) {
@@ -102,7 +96,7 @@ func TestV5AdaptEncryptedHistoryPassthrough(t *testing.T) {
 	ep := Endpoints{ModelGateway: server.URL}
 	turn := &NativeTurn{ConversationID: "conv-enc", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
-	ch := V5Adapt(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, nil, 0)
+	ch := V5AdaptFull(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, nil, 0, V5AdaptOptions{})
 	for range ch {
 	}
 	if len(turn.Histories) != 1 {

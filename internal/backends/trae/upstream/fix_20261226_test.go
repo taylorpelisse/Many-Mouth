@@ -181,7 +181,7 @@ func TestV5StreamWireHeadersMatchV3(t *testing.T) {
 }
 
 func TestV5RunContextToolListPassesRiskMinimum(t *testing.T) {
-	rc := V5BuildRunContext(&ResolvedModel{ConfigName: "cfg"}, nil)
+	rc := v5BuildRunContext(&ResolvedModel{ConfigName: "cfg"}, nil, "")
 	caps := rc["capabilities"].(map[string]any)
 	list, ok := caps["available_tool_list"].([]string)
 	if !ok || len(list) < 10 {
@@ -272,7 +272,7 @@ func TestModelCatalogEndpointHeaders(t *testing.T) {
 	}
 }
 
-func TestModeInfoAndUserPayStatusRequests(t *testing.T) {
+func TestCreditUsageRequest(t *testing.T) {
 	clearHeaderEnv(t)
 	type recorded struct {
 		path    string
@@ -292,46 +292,10 @@ func TestModeInfoAndUserPayStatusRequests(t *testing.T) {
 	opts := ActivityOptions{AuthHost: srv.URL, UsageAPIHost: srv.URL, IDEVersion: "3.4.44"}
 	device := &account.DeviceProfile{DeviceID: "dev-1", DeviceModel: "82RC", CPU: "Intel", OSName: "windows", MachineID: "machine-1"}
 
-	if res := GetModeInfo(context.Background(), srv.Client(), opts, "tok", device, nil); !res.OK {
-		t.Fatalf("GetModeInfo = %+v", res)
-	}
-	mode := got[0]
-	if mode.path != "/api/v1/commercial/get_mode_info" {
-		t.Fatalf("get_mode_info path = %q", mode.path)
-	}
-	if mode.body["function"] != "chat_v3" || mode.body["mode_type"] != float64(1) || mode.body["access_type"] != float64(0) {
-		t.Fatalf("get_mode_info body = %#v", mode.body)
-	}
-	if mode.headers.Get("X-App-Id") != DefaultAppID || mode.headers.Get("X-Ide-Version") != "3.4.44" || mode.headers.Get("X-Ide-Version-Code") != "20261224" || mode.headers.Get("Cache-Control") != "no-store" || mode.headers.Get("Package-Type") != "stable_cn" || mode.headers.Get("X-Ss-Dp") != "787976" {
-		t.Fatalf("get_mode_info headers = %#v", mode.headers)
-	}
-	if !strings.Contains(mode.headers.Get("User-Agent"), "Electron/39.2.7") {
-		t.Fatalf("get_mode_info UA = %q", mode.headers.Get("User-Agent"))
-	}
-	if mode.headers.Get("X-Bridge-Transport") != "" || mode.headers.Get("X-Harness") != "" {
-		t.Fatalf("get_mode_info should not send bridge/harness: %#v", mode.headers)
-	}
-
-	if res := UserPayStatus(context.Background(), srv.Client(), opts, "tok", device); !res.OK {
-		t.Fatalf("UserPayStatus = %+v", res)
-	}
-	pay := got[1]
-	if pay.path != UserPayStatusPath || pay.body["trae_client"] != "IDE" || pay.body["device_id"] != "dev-1" {
-		t.Fatalf("UserPayStatus path/body = %q/%#v", pay.path, pay.body)
-	}
-	for _, absent := range []string{"X-Device-Id", "X-Device-Brand", "X-Device-Type", "X-Os-Version"} {
-		if v := pay.headers.Get(absent); v != "" {
-			t.Fatalf("UserPayStatus should not send %s, got %q", absent, v)
-		}
-	}
-	if pay.headers.Get("X-User-Region") != "CN" || pay.headers.Get("App-Version") != "3.4.44" || len(pay.headers.Get("X-Request-Id")) != 36 || len(pay.headers.Get("X-Tt-Trace-Id")) != 55 {
-		t.Fatalf("UserPayStatus headers = %#v", pay.headers)
-	}
-
 	if res := CreditUsage(context.Background(), srv.Client(), opts, "tok", device); !res.OK {
 		t.Fatalf("CreditUsage = %+v", res)
 	}
-	credit := got[2]
+	credit := got[0]
 	if credit.headers.Get("X-Device-Id") != "" || credit.headers.Get("X-User-Region") != "CN" || credit.headers.Get("App-Version") != "3.4.44" {
 		t.Fatalf("CreditUsage headers = %#v", credit.headers)
 	}

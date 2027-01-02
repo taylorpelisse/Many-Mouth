@@ -27,35 +27,37 @@ var estimateDefaults = map[string]float64{"a": 570.0, "b": 14.0, "c": 1600.0}
 const estimateCoefSetting = "billing:estimate_coef"
 
 type usageRecord struct {
-	RequestID        string
-	APIKeyID         string
-	AccountID        string
-	Provider         string
-	Model            string
-	Endpoint         string
-	Status           int
-	PromptTokens     int
-	CompletionTokens int
-	TotalTokens      int
-	CachedTokens     int
-	Credits          float64
-	CreditsKnown     bool
-	FirstToken       int
-	LatencyMS        int
-	Error            string
-	SourceIP         string
-	Client           string
-	Reasoning        string
-	ToolCalls        int
-	ToolsUsed        bool
-	Transport        string
-	Truncated        bool
-	ContextWindow    int
-	ContextCompacted bool
-	ConversationKey  string
-	EstimateFailure  bool
-	ProducedChars    int
-	pendingRemoved   bool
+	RequestID               string
+	APIKeyID                string
+	AccountID               string
+	Provider                string
+	Model                   string
+	Endpoint                string
+	Status                  int
+	PromptTokens            int
+	CompletionTokens        int
+	TotalTokens             int
+	CachedTokens            int
+	Credits                 float64
+	CreditsKnown            bool
+	FirstToken              int
+	LatencyMS               int
+	Error                   string
+	SourceIP                string
+	Client                  string
+	Reasoning               string
+	ToolCalls               int
+	ToolsUsed               bool
+	Transport               string
+	Truncated               bool
+	ContextWindow           int
+	ContextCompacted        bool
+	ContextGatewayCompacted bool
+	ContextTrimmed          bool
+	ConversationKey         string
+	EstimateFailure         bool
+	ProducedChars           int
+	pendingRemoved          bool
 }
 
 func truncateStr(value string, limit int) string {
@@ -81,8 +83,9 @@ const (
 	usageEventInsertSQL   = "INSERT INTO usage_events(request_id, api_key_id, account_id, provider, model, endpoint, status, " +
 		"prompt_tokens, completion_tokens, total_tokens, first_token_ms, latency_ms, error, " +
 		"source_ip, client, reasoning_effort, context_window, cached_tokens, credits, " +
-		"conversation_key, tools_used, tool_calls, transport, truncated, billing_ok, billing_type, context_compacted, created_at) " +
-		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+		"conversation_key, tools_used, tool_calls, transport, truncated, billing_ok, billing_type, context_compacted, " +
+		"context_gateway_compacted, context_trimmed, created_at) " +
+		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 	usageDailyUpdateSQL = "UPDATE usage_daily SET requests = requests + ?, errors = errors + ?, " +
 		"prompt_tokens = prompt_tokens + ?, completion_tokens = completion_tokens + ?, " +
 		"total_tokens = total_tokens + ?, cached_tokens = cached_tokens + ?, credits = credits + ?, " +
@@ -465,6 +468,8 @@ func (g *Gateway) writeUsageBatchDB(records []usageRecord, timeout time.Duration
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	var exhaustedPairs [][2]string
+	exhaustedSeen := map[string]struct{}{}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -516,7 +521,7 @@ func (g *Gateway) writeUsageBatchDB(records []usageRecord, timeout time.Duration
 			truncateStr(rec.Error, 1000), truncateStr(rec.SourceIP, 64), truncateStr(rec.Client, 64),
 			truncateStr(rec.Reasoning, 32), rec.ContextWindow, cached, credits, truncateStr(rec.ConversationKey, 200),
 			boolInt(rec.ToolsUsed), rec.ToolCalls, truncateStr(rec.Transport, 16), boolInt(rec.Truncated),
-			billingOK, billingType, boolInt(rec.ContextCompacted), now,
+			billingOK, billingType, boolInt(rec.ContextCompacted), boolInt(rec.ContextGatewayCompacted), boolInt(rec.ContextTrimmed), now,
 		); err != nil {
 			return err
 		}
@@ -581,6 +586,12 @@ func (g *Gateway) writeUsageBatchDB(records []usageRecord, timeout time.Duration
 			if err := credit.DebitTx(ctx, tx, provider, rec.AccountID, credits, rec.RequestID); err != nil {
 				return err
 			}
+			if avail, calibrated, err := credit.SnapshotAvailableTx(ctx, tx, provider, rec.AccountID); err == nil && calibrated && avail <= 0 {
+				if _, seen := exhaustedSeen[provider+"|"+rec.AccountID]; !seen {
+					exhaustedSeen[provider+"|"+rec.AccountID] = struct{}{}
+					exhaustedPairs = append(exhaustedPairs, [2]string{provider, rec.AccountID})
+				}
+			}
 		}
 	}
 
@@ -609,6 +620,7 @@ func (g *Gateway) writeUsageBatchDB(records []usageRecord, timeout time.Duration
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	g.markCreditExhaustedAccounts(exhaustedPairs)
 	// 事务已提交，先从 pending 扣减再估算补账，避免 used 已更新但 pending 未清导致重复计数。
 	g.removePendingBatch(records)
 	for i := range records {
@@ -626,6 +638,21 @@ func (g *Gateway) writeUsageBatchDB(records []usageRecord, timeout time.Duration
 
 // trimUsageEvents 保留最近 usageEventLimit 条已结算调用日志；
 // 尚未回灌账单的 unknown 行保留到超过账单窗口与安全余量后才允许清理。
+func (g *Gateway) markCreditExhaustedAccounts(pairs [][2]string) {
+	if g == nil || g.reg == nil || len(pairs) == 0 {
+		return
+	}
+	for _, pair := range pairs {
+		prov, ok := g.reg.Get(pair[0])
+		if !ok {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		provider.MarkSnapshotCreditExhausted(ctx, prov, pair[1])
+		cancel()
+	}
+}
+
 func (g *Gateway) trimUsageEvents() {
 	if g == nil || g.db == nil || g.db.Write() == nil {
 		return
@@ -953,12 +980,22 @@ func (g *Gateway) applyBilling(ctx context.Context, requestID string, cachedToke
 		deltaCached, deltaCredits, billedCached, billedPrompt, billedCount, now, day, provider); err != nil {
 		return err
 	}
+	exhausted := false
 	if deltaCredits > 0 && accountID != "" {
 		if err := credit.DebitTx(ctx, tx, providerID, accountID, deltaCredits, requestID); err != nil {
 			return err
 		}
+		if avail, calibrated, err := credit.SnapshotAvailableTx(ctx, tx, provider, accountID); err == nil && calibrated && avail <= 0 {
+			exhausted = true
+		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if exhausted {
+		g.markCreditExhaustedAccounts([][2]string{{provider, accountID}})
+	}
+	return nil
 }
 
 func (g *Gateway) clearAttachBillingRetry(requestID string) {
@@ -1133,38 +1170,8 @@ func (g *Gateway) estimateCoefficients() map[string]float64 {
 	return result
 }
 
-// accountCacheRatio 账号最近 200 条真实账单的缓存命中比例。
-func accountCacheRatio(ctx context.Context, db usageQuerier, accountID string) float64 {
-	if db == nil || accountID == "" {
-		return 0
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	row, err := queryRowMapContext(ctx, db,
-		"SELECT SUM(cached_tokens) AS cached, SUM(prompt_tokens) AS prompt FROM ("+
-			"SELECT cached_tokens, prompt_tokens FROM usage_events "+
-			"WHERE account_id = ? AND billing_ok = 1 AND billing_type = 'bill' "+
-			"AND prompt_tokens > 0 ORDER BY id DESC LIMIT 200)", accountID)
-	if err != nil {
-		return 0
-	}
-	total := asFloat(row["prompt"])
-	if total <= 0 {
-		return 0
-	}
-	ratio := asFloat(row["cached"]) / total
-	if ratio < 0 {
-		return 0
-	}
-	if ratio > 1 {
-		return 1
-	}
-	return ratio
-}
-
-// estimateCreditsFor 对齐 Python api_keys.estimate_credits_for：
-// 优先模型倍率线性公式，缺失时退回账号/全局最近真实账单均价。
+// estimateCreditsFor 无上游订单时估算：积分走账号同模型经验实付单价（不依赖缓存率公式），
+// 缓存 token 优先用上游显式上报值，否则参考非反推干净样本的缓存率作展示（不回喂积分）。
 func estimateCreditsFor(ctx context.Context, db usageQuerier, accountID string, promptTokens int, modelName string, completionTokens int, cachedTokens *int) (int, float64) {
 	if db == nil || promptTokens <= 0 {
 		return 0, 0
@@ -1172,76 +1179,27 @@ func estimateCreditsFor(ctx context.Context, db usageQuerier, accountID string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ratio := accountCacheRatio(ctx, db, accountID)
 	cached := 0
 	if cachedTokens != nil {
-		cached = *cachedTokens
-		if cached < 0 {
-			cached = 0
-		}
-		if cached > promptTokens {
-			cached = promptTokens
-		}
+		cached = max(0, min(*cachedTokens, promptTokens))
 	} else {
-		cached = int(math.Round(float64(promptTokens) * ratio))
-		if cached > promptTokens {
-			cached = promptTokens
-		}
+		cached = int(math.Round(float64(promptTokens) * credit.EmpiricalCacheRatio(ctx, db, accountID)))
 	}
-	costs := modelCosts(ctx, db)
-	cost := lookupModelCost(costs, modelName)
+	if unitPrice := credit.EmpiricalModelUnitPrice(ctx, db, accountID, modelName); unitPrice > 0 {
+		return cached, round4(float64(promptTokens) * unitPrice)
+	}
+	// 无历史实付账单时退回目录公式（cached 仅来自上游显式上报时非零）。
+	cost := lookupModelCost(modelCosts(ctx, db), modelName)
 	if cost > 0 {
 		coef := estimateCoefficientsFromDB(ctx, db)
 		uncached := float64(promptTokens - cached)
-		if uncached < 0 {
-			uncached = 0
-		}
-		completion := completionTokens
-		if completion < 0 {
-			completion = 0
-		}
-		credits := cost * (coef["a"]*uncached + coef["b"]*float64(cached) + coef["c"]*float64(completion)) * 1e-6
+		completion := float64(max(0, completionTokens))
+		credits := cost * (coef["a"]*uncached + coef["b"]*float64(cached) + coef["c"]*completion) * 1e-6
 		if credits > 0 {
 			return cached, round4(credits)
 		}
 	}
-	rates := func(where string, args ...any) (float64, float64) {
-		row, err := queryRowMapContext(ctx, db,
-			"SELECT SUM(credits) AS credits, SUM(cached_tokens) AS cached, SUM(prompt_tokens) AS prompt FROM ("+
-				"SELECT credits, cached_tokens, prompt_tokens FROM usage_events WHERE "+where+" AND billing_ok = 1 "+
-				"AND billing_type = 'bill' AND prompt_tokens > 0 ORDER BY id DESC LIMIT 200)", args...)
-		if err != nil {
-			return 0, 0
-		}
-		total := asFloat(row["prompt"])
-		if total <= 0 {
-			return 0, 0
-		}
-		creditRate := asFloat(row["credits"]) / total
-		if creditRate < 0 {
-			creditRate = 0
-		}
-		cacheRate := asFloat(row["cached"]) / total
-		if cacheRate < 0 {
-			cacheRate = 0
-		}
-		if cacheRate > 1 {
-			cacheRate = 1
-		}
-		return creditRate, cacheRate
-	}
-	creditRate, cacheRate := rates("account_id = ?", accountID)
-	if creditRate <= 0 {
-		creditRate, cacheRate = rates("1 = 1")
-	}
-	if creditRate <= 0 {
-		return 0, 0
-	}
-	cached = int(math.Round(float64(promptTokens) * cacheRate))
-	if cached > promptTokens {
-		cached = promptTokens
-	}
-	return cached, round4(float64(promptTokens) * creditRate)
+	return cached, 0
 }
 
 // attachProviderRealtimeBilling 请求完成后按后端定价本地估算积分并实时扣减快照。
@@ -1526,6 +1484,7 @@ func (g *Gateway) estimateStaleCredits(ctx context.Context, olderThan int) int {
 	rows.Close()
 
 	updated := 0
+	var exhaustedPairs [][2]string
 	now := time.Now().Unix()
 	for _, row := range candidates {
 		var cachedPtr *int
@@ -1571,12 +1530,16 @@ func (g *Gateway) estimateStaleCredits(ctx context.Context, olderThan int) int {
 			if err := credit.DebitTx(ctx, tx, row.provider, row.accountID, deltaCredits, row.requestID); err != nil {
 				return 0
 			}
+			if avail, calibrated, err := credit.SnapshotAvailableTx(ctx, tx, provider, row.accountID); err == nil && calibrated && avail <= 0 {
+				exhaustedPairs = append(exhaustedPairs, [2]string{provider, row.accountID})
+			}
 		}
 		updated++
 	}
 	if err := tx.Commit(); err != nil {
 		return 0
 	}
+	g.markCreditExhaustedAccounts(exhaustedPairs)
 	return updated
 }
 

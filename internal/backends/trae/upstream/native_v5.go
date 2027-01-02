@@ -9,9 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -89,11 +89,6 @@ func v5RunContextToolList(customSetting string) []string {
 		out = append(out, name)
 	}
 	return out
-}
-
-// V5BuildRunContext 构造 V5 新上下文所需 run_context。
-func V5BuildRunContext(resolved *ResolvedModel, entries []map[string]any) map[string]any {
-	return v5BuildRunContext(resolved, entries, "")
 }
 
 func v5BuildRunContext(resolved *ResolvedModel, entries []map[string]any, customToolList string) map[string]any {
@@ -301,7 +296,7 @@ func V5ToolResultEntry(callID, toolName, content string, isError bool) map[strin
 	return entry
 }
 
-var v5RouteFallbackStatuses = map[int]bool{404: true, 405: true, 410: true, 501: true}
+var v5RouteFallbackStatuses = map[int]bool{http.StatusNotFound: true, http.StatusMethodNotAllowed: true, http.StatusGone: true, http.StatusNotImplemented: true}
 
 // v5BodyEncodingHeader 是 V5 请求体压缩后携带的编码头。
 const v5BodyEncodingHeader = "x-trae-body-encoding"
@@ -564,7 +559,7 @@ func V5RaiseError(data map[string]any) error {
 	message = ErrorMessageWithCode(message, code)
 	lower := strings.ToLower(message)
 	if IsModelServiceUnavailable(code, message) {
-		// 上游模型服务瞬时内部错误：不降级文本桥，交给网关换号重试原生通道。
+		// 上游模型服务瞬时内部错误：不记账号故障，交给网关换号重试原生通道。
 		return &UpstreamError{Message: message, Status: http.StatusServiceUnavailable, AccountFault: false, Code: code}
 	}
 	requestSide := code == "400" || code == "4001" || code == "4023"
@@ -578,22 +573,26 @@ func V5RaiseError(data map[string]any) error {
 	}
 	action := stringField(data, "recovery_action")
 	if action == "rebuild_context" {
-		return &NativeUnavailable{Message: "native v5 rebuild_context: " + message}
+		log.Printf("[trae] native v5 rebuild_context: %s", message)
+		return &NativeUnavailable{Message: message}
 	}
 	if action == "retry_request" {
 		exhausted := code == "4008" || code == "1008" || strings.Contains(lower, "exceeded the quota") || strings.Contains(lower, "积分不足") || strings.Contains(lower, "额度不足")
-		return &UpstreamError{Message: "native v5 retry_request: " + message, Status: http.StatusServiceUnavailable, AccountFault: exhausted, Code: code}
+		log.Printf("[trae] native v5 retry_request: %s", message)
+		return &UpstreamError{Message: message, Status: http.StatusServiceUnavailable, AccountFault: exhausted, Code: code}
 	}
 	if IsContextLengthExceeded(code, message) || IsMessageTooLong(code, message) {
 		// 上下文超长 / 单条消息过长是请求侧问题：直接以 400 返回，不冷却账号、不回退 V3/文本。
 		return &UpstreamError{Message: message, Status: http.StatusBadRequest, AccountFault: false, Code: code}
 	}
 	if code == "5100010" || code == "5100013" || (strings.Contains(lower, "context") && (strings.Contains(lower, "unavailable") || strings.Contains(lower, "does not match"))) {
-		return &NativeUnavailable{Message: "native v5 context error: " + message}
+		log.Printf("[trae] native v5 context error: %s", message)
+		return &NativeUnavailable{Message: message}
 	}
 	if requestSide {
 		// 请求侧拒绝（参数/工具/上下文）只影响当次请求，不能污染账号+模型级缓存。
-		return &NativeUnavailable{Message: "native v5 request rejected: " + message, Deterministic: nativeModelUnsupportedText(lower)}
+		log.Printf("[trae] native v5 request rejected: %s", message)
+		return &NativeUnavailable{Message: message, Deterministic: nativeModelUnsupportedText(lower)}
 	}
 	if code == "9090" || code == "991210" {
 		return &UpstreamError{Message: message, Status: http.StatusServiceUnavailable, AccountFault: false, Code: code}
@@ -658,228 +657,6 @@ func v5ReportedUsage(total, ctxUsage map[string]int) map[string]int {
 		out["total_tokens"] = v
 	}
 	return out
-}
-
-// V5Adapt 运行 V5 一轮 generate 流并把事件适配成翻译层事件。
-// 内部处理 ToolSearch -> invoke 与 DeferExecuteTool -> 客户端工具映射。
-func v5AdaptLegacy(ctx context.Context, client *http.Client, cfg *config.Config, ep Endpoints, token, userID string, device account.DeviceProfile, turn *NativeTurn, body map[string]any, backMap map[string]string, retries int) <-chan map[string]any {
-	out := make(chan map[string]any, 16)
-	go func() {
-		defer close(out)
-		send := func(ev map[string]any) bool {
-			select {
-			case out <- ev:
-				return true
-			case <-ctx.Done():
-				return false
-			}
-		}
-		usageTotal := map[string]int{}
-		usageCtx := map[string]int{}
-		current := body
-		for round := 0; round < 8; round++ {
-			if ctx.Err() != nil {
-				return
-			}
-			var calls = map[string]*v5Call{}
-			var order []string
-			var toolResults []map[string]any
-			var lastBody map[string]any
-			streamRetries := 0
-			if round == 0 {
-				streamRetries = retries
-			}
-			events, closeFn, err := NativeStream(ctx, client, cfg, ep, token, userID, device, current, V5GeneratePath, streamRetries)
-			if err != nil {
-				var na *NativeUnavailable
-				if errors.As(err, &na) {
-					send(map[string]any{"event": "error", "data": map[string]any{"code": "", "message": na.Message, "fallback": true}})
-				} else {
-					send(map[string]any{"event": "error", "data": map[string]any{"code": "", "message": err.Error()}})
-				}
-				return
-			}
-			var streamErr error
-			for ev := range events {
-				if ev.Err != nil {
-					streamErr = ev.Err
-					break
-				}
-				switch ev.Event {
-				case "error":
-					streamErr = V5RaiseError(ev.Data)
-				case "context_config":
-					if cid := stringField(ev.Data, "context_id"); cid != "" {
-						turn.ContextID = cid
-					}
-				case "history":
-					if history, ok := ev.Data["history"].(map[string]any); ok {
-						hid := stringField(history, "history_id")
-						if hid != "" && !slices.Contains(turn.HistoryIDs, hid) {
-							turn.HistoryIDs = append(turn.HistoryIDs, hid)
-						}
-					}
-				case "reasoning_delta":
-					delta := stringField(ev.Data, "delta")
-					if delta == "" {
-						delta = firstString(ev.Data, "reasoning_content", "text")
-					}
-					if delta != "" {
-						send(map[string]any{"event": "reasoning_delta", "data": map[string]any{"delta": delta}})
-					}
-				case "output_text_delta":
-					delta := stringField(ev.Data, "delta")
-					phase := strings.ToLower(stringField(ev.Data, "phase"))
-					if delta != "" {
-						if phase == "thinking" || phase == "reasoning" || phase == "thought" || phase == "analysis" {
-							send(map[string]any{"event": "reasoning_delta", "data": map[string]any{"delta": delta}})
-						} else {
-							send(map[string]any{"event": "text_delta", "data": map[string]any{"delta": delta}})
-						}
-					}
-				case "token_usage":
-					v5MergeRoundUsage(usageTotal, usageCtx, ev.Data)
-				case "request_wait_in_queue", "queue_continue":
-					send(map[string]any{"event": ev.Event, "data": ev.Data})
-				case "content_security":
-					send(map[string]any{"event": "content_security", "data": ev.Data})
-				case "tool_call_delta":
-					callID := stringField(ev.Data, "tool_call_id")
-					if callID == "" {
-						continue
-					}
-					call := calls[callID]
-					if call == nil {
-						call = &v5Call{ID: callID, Args: map[string]any{}}
-						calls[callID] = call
-						order = append(order, callID)
-					}
-					if tn := stringField(ev.Data, "tool_name"); tn != "" {
-						call.Name = tn
-					}
-					if params, ok := ev.Data["params"].(map[string]any); ok {
-						mergeJSONMap(call.Args, params)
-					}
-				case "done", "turn_completion", "workflow_finish", "request_completion":
-					if name := stringField(ev.Data, "finish_reason"); name != "" {
-						_ = name
-					}
-				}
-			}
-			closeFn()
-			if streamErr != nil {
-				var na *NativeUnavailable
-				if errors.As(streamErr, &na) {
-					send(map[string]any{"event": "error", "data": map[string]any{"code": "", "message": na.Message, "fallback": true, "deterministic": na.Deterministic}})
-				} else {
-					data := map[string]any{"code": "", "message": streamErr.Error(), "account_fault": false}
-					var ue *UpstreamError
-					if errors.As(streamErr, &ue) {
-						data["code"] = ue.Code
-						data["account_fault"] = ue.AccountFault
-						if ue.Status > 0 {
-							data["status"] = ue.Status
-						}
-					}
-					send(map[string]any{"event": "error", "data": data})
-				}
-				return
-			}
-			if len(usageTotal) > 0 {
-				turn.BilledPromptTokens = usageTotal["prompt_tokens"]
-				turn.BilledCachedTokens = usageTotal["cache_read_input_tokens"] + usageTotal["cache_creation_input_tokens"]
-				turn.BilledCompletionTokens = usageTotal["completion_tokens"]
-				turn.ReportedPromptTokens = usageCtx["prompt_tokens"]
-				send(map[string]any{"event": "token_usage", "data": map[string]any{"usage": v5ReportedUsage(usageTotal, usageCtx)}})
-			}
-			if len(order) == 0 {
-				return
-			}
-			// 处理工具调用：ToolSearch/DeferExecuteTool 内部处理，其余映射为客户端工具。
-			var clientCalls []map[string]any
-			for _, id := range order {
-				call := calls[id]
-				switch call.Name {
-				case V5SearchTool:
-					names := stringSlice(call.Args["tool_names"])
-					var found []map[string]any
-					for _, entry := range backMap {
-						_ = entry
-					}
-					invokeBody := map[string]any{
-						"context_id": turn.ContextID,
-						"tool_name":  V5SearchTool,
-						"params":     map[string]any{"tool_names": names},
-					}
-					resp, err := V5Invoke(ctx, client, cfg, ep, token, userID, device, invokeBody)
-					content := "{}"
-					if err == nil {
-						if tr, ok := resp["tool_result"].(map[string]any); ok {
-							raw, _ := json.Marshal(tr)
-							content = string(raw)
-						}
-						found = nil
-					}
-					_ = found
-					toolResults = append(toolResults, V5ToolResultEntry(id, call.Name, content, err != nil))
-				case V5DeferTool:
-					toolName := stringField(call.Args, "toolName")
-					params := call.Args["params"]
-					rawParams, _ := json.Marshal(params)
-					clientName, clientArgs := NativeClientCall(toolName, string(rawParams), backMap)
-					clientCalls = append(clientCalls, map[string]any{
-						"event": "tool_call", "data": map[string]any{
-							"tool_calls": []map[string]any{{"id": id, "function": map[string]any{"name": clientName, "arguments": clientArgs}}},
-						},
-					})
-				default:
-					clientName, clientArgs := NativeClientCall(call.Name, mustJSONString(call.Args), backMap)
-					clientCalls = append(clientCalls, map[string]any{
-						"event": "tool_call", "data": map[string]any{
-							"tool_calls": []map[string]any{{"id": id, "function": map[string]any{"name": clientName, "arguments": clientArgs}}},
-						},
-					})
-				}
-			}
-			for _, ev := range clientCalls {
-				send(ev)
-			}
-			if len(clientCalls) > 0 {
-				return
-			}
-			if len(toolResults) == 0 {
-				return
-			}
-			// 只有内部云端工具结果时继续续接
-			next := V5BuildContinueBody(turn, toolResults, nil, turn.AfterCompaction || V5SkipCompaction(cfg))
-			current = next
-			_ = lastBody
-		}
-	}()
-	return out
-}
-
-type v5Call struct {
-	ID   string
-	Name string
-	Args map[string]any
-}
-
-func mergeJSONMap(dst, src map[string]any) {
-	for k, v := range src {
-		if existing, ok := dst[k].(map[string]any); ok {
-			if incoming, ok := v.(map[string]any); ok {
-				mergeJSONMap(existing, incoming)
-				continue
-			}
-		}
-		dst[k] = v
-	}
-}
-
-func mustJSONString(v any) string {
-	raw, _ := json.Marshal(v)
-	return string(raw)
 }
 
 func randRead(b []byte) (int, error) {

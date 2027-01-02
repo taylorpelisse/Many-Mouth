@@ -842,6 +842,43 @@ func (p *Provider) ReportFailure(accountID string, err error) {
 	}
 }
 
+// MarkSnapshotCreditExhausted 在积分快照可用余额归零或上游刷新余额为 0 时直接进入「积分不足」用尽停用，
+// 与命中上游 1000007 的状态形态一致（停用 + 硬冷却 + 持久化冷却记录，照常签到/刷积分，到期自动恢复）。
+func (p *Provider) MarkSnapshotCreditExhausted(ctx context.Context, accountID string) {
+	if p == nil || p.store == nil || accountID == "" {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if p.quotaDisabled(accountID) {
+		return
+	}
+	acc, err := p.store.getAccount(cctx, accountID)
+	if err != nil || acc == nil || acc.Disabled {
+		// 手动停用或未找到记录不覆盖。
+		return
+	}
+	p.statsMu.Lock()
+	authFailed := false
+	if st := p.stats[accountID]; st != nil {
+		authFailed = st.authFailed
+	}
+	p.statsMu.Unlock()
+	if authFailed {
+		return
+	}
+	if p.db != nil {
+		_ = credit.SetZero(cctx, p.db, credit.ProviderXhx, accountID)
+	}
+	p.updateBalance(accountID, 0, nil, nil)
+	seconds := p.creditExhaustedCooldownSeconds()
+	reason := "积分快照余额归零"
+	p.markFailure(accountID, "积分不足", seconds, true, reason)
+	p.store.addEvent(cctx, "credit", accountID, "exhausted", reason)
+	_ = p.store.setDisabled(cctx, accountID, true)
+	p.store.addEvent(cctx, "status", accountID, "disable", reason)
+}
+
 // creditExhaustedCooldownSeconds 返回积分耗尽后的冷却秒数，取通用设置里的 Xhx 配置，未配置回退默认值。
 func (p *Provider) creditExhaustedCooldownSeconds() int64 {
 	p.mu.RLock()
@@ -1875,6 +1912,9 @@ func (p *Provider) refreshPointsFor(ctx context.Context, acc *Account) (map[stri
 	p.updateBalance(acc.AccountID, available, expiring, expireAt)
 	if balancePresent {
 		_, _ = credit.Sync(ctx, p.db, credit.ProviderXhx, acc.AccountID, float64(available), "")
+		if available <= 0 {
+			p.MarkSnapshotCreditExhausted(ctx, acc.AccountID)
+		}
 	}
 	return snap, nil
 }

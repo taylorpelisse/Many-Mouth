@@ -278,11 +278,6 @@ ON CONFLICT(account_id) DO UPDATE SET
 	return err
 }
 
-// DefaultDevice 导出的默认设备指纹生成器，供 provider 在账号缺少设备档案时兜底。
-func DefaultDevice(userID string) DeviceProfile {
-	return defaultDevice(userID)
-}
-
 // defaultDevice 在导入未携带设备信息时生成一份 Windows 桌面客户端指纹。
 func defaultDevice(userID string) DeviceProfile {
 	def := config.DefaultTraeProfile()

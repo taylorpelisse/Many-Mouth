@@ -46,13 +46,15 @@ type ToolCall struct {
 }
 
 type Message struct {
-	Role       Role            `json:"role"`
-	Content    []ContentPart   `json:"content,omitempty"`
-	Name       string          `json:"name,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
-	Reasoning  string          `json:"reasoning,omitempty"`
-	Raw        json.RawMessage `json:"-"`
+	Role       Role          `json:"role"`
+	Content    []ContentPart `json:"content,omitempty"`
+	Name       string        `json:"name,omitempty"`
+	ToolCallID string        `json:"tool_call_id,omitempty"`
+	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
+	Reasoning  string        `json:"reasoning,omitempty"`
+	// IsError 标记工具结果是否失败（Anthropic tool_result 的 is_error）。
+	IsError bool            `json:"is_error,omitempty"`
+	Raw     json.RawMessage `json:"-"`
 }
 
 // Text 返回消息里的纯文本内容。
@@ -118,6 +120,8 @@ type ChatRequest struct {
 	RawBody               []byte            `json:"-"`
 	// ForceNative 强制工具探针走原生通道。
 	ForceNative bool `json:"-"`
+	// Thinking 标记下游（Anthropic）开启了扩展思考，推理增量需按 thinking 块下发。
+	Thinking bool `json:"-"`
 }
 
 // EventType 是统一流式事件类型。
@@ -176,9 +180,15 @@ type ChatEvent struct {
 	Synthetic bool `json:"-"`
 	// ContextCompacted 标记本轮上游服务端对上下文做了压缩，网关据此豁免 inputFloor；不写入客户端 JSON。
 	ContextCompacted bool `json:"-"`
+	// ContextGatewayCompacted 标记本轮压缩由网关自身完成（本地折叠/模型总结压缩，对应 trae 的 localCompressed），
+	// 仅用于日志区分压缩来源；不写入客户端 JSON。
+	ContextGatewayCompacted bool `json:"-"`
 	// ContextPartial 标记本轮发往上游的 prompt 只是客户端请求的一部分（服务端续聊只发尾段，或全量重放被预算裁剪），
 	// 上游上报的 prompt_tokens 才是模型真实上下文，网关据此豁免 inputFloor；不写入客户端 JSON。
 	ContextPartial bool `json:"-"`
+	// ContextTrimmed 标记网关侧因请求体预算对重放内容做了裁切（对应 prepareUnifiedReplay 的 Partial，不含正常续聊只发尾段）；
+	// 仅用于日志展示裁切状态；不写入客户端 JSON。
+	ContextTrimmed bool `json:"-"`
 }
 
 // ChatStream 是 Provider 返回的流式事件迭代器；结束返回 io.EOF。

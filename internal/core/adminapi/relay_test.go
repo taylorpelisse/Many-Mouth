@@ -114,7 +114,7 @@ func TestRelayLogsItemsCarryContextCompacted(t *testing.T) {
 	if got, ok := relayTestValue(t, items[0], "context_compacted").(bool); !ok || got {
 		t.Fatalf("context_compacted = %#v, want false", relayTestValue(t, items[0], "context_compacted"))
 	}
-	for _, key := range []string{"ip", "account_label", "model", "endpoint", "charge_type", "billing_type", "transport", "tools_used", "truncated", "provider"} {
+	for _, key := range []string{"ip", "account_label", "model", "endpoint", "charge_type", "billing_type", "transport", "tools_used", "truncated", "provider", "context_gateway_compacted", "context_trimmed"} {
 		relayTestValue(t, items[0], key)
 	}
 	if got := relayTestValue(t, items[0], "charge_type"); got != "text" {

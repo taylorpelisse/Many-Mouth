@@ -68,7 +68,7 @@ func TestV3ResumeSessionAcceptsDifferentModel(t *testing.T) {
 	db := newTestDB(t)
 	p := newTestProvider(t, &config.Config{
 		ModelGateway: server.URL, UsageAPIHost: server.URL, NativeTools: true, NativeV5: false,
-		NativeContinuation: true, NativeRetries: 0, NativeHistoryTTL: config.SecondsPerDay,
+		NativeContinuation: true, NativeMultiModelContinuation: true, NativeRetries: 0, NativeHistoryTTL: config.SecondsPerDay,
 	}, db)
 	p.billing = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

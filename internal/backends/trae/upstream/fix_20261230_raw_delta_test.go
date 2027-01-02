@@ -32,7 +32,7 @@ func TestV5AdaptRecoversSplitArgumentsDelta(t *testing.T) {
 	turn := &NativeTurn{ConversationID: "conv-1", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
 	backMap := map[string]string{NativeMcpToolPrefix + "Read": "Read"}
-	ch := V5Adapt(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, backMap, 0)
+	ch := V5AdaptFull(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, backMap, 0, V5AdaptOptions{})
 	var doneArgs string
 	for ev := range ch {
 		name, _ := ev["event"].(string)

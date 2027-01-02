@@ -384,9 +384,6 @@ func BuildDeviceProof(method, path, clientID, refreshToken, privateKeyPEM string
 	}, nil
 }
 
-// RandomTraceID 生成 32 位十六进制 trace id。
-func RandomTraceID() string { return randomHex(16) }
-
 func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)

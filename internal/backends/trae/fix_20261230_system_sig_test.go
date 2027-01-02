@@ -10,8 +10,8 @@ func sigTextMsg(role model.Role, text string) model.Message {
 	return model.Message{Role: role, Content: []model.ContentPart{{Type: "text", Text: text}}}
 }
 
-// system 提示词每轮变化（时间、情绪、记忆）不应导致历史链签名变化。
-func TestHistoryChainSigIgnoresSystemPrompt(t *testing.T) {
+// 链签名忽略 system/developer：客户端每轮注入变化的时间/记忆不导致续聊书签失配。
+func TestHistoryChainSigIncludesSystemPrompt(t *testing.T) {
 	a := []model.Message{
 		sigTextMsg(model.RoleSystem, "sys A 22:00"),
 		sigTextMsg(model.RoleUser, "hello"),
@@ -26,7 +26,7 @@ func TestHistoryChainSigIgnoresSystemPrompt(t *testing.T) {
 		t.Fatal("signature must not be empty")
 	}
 	if historyChainSig(a) != historyChainSig(b) {
-		t.Fatal("system prompt change must not alter chain signature")
+		t.Fatal("system prompt change must be ignored by chain signature")
 	}
 	dev := []model.Message{
 		sigTextMsg(model.Role("developer"), "dev B"),
@@ -34,11 +34,11 @@ func TestHistoryChainSigIgnoresSystemPrompt(t *testing.T) {
 		sigTextMsg(model.RoleAssistant, "hi"),
 	}
 	if historyChainSig(a) != historyChainSig(dev) {
-		t.Fatal("developer prompt change must not alter chain signature")
+		t.Fatal("developer prompt change must be ignored by chain signature")
 	}
 }
 
-// 其余消息变化仍必须改变签名，且只有 system 时返回空串。
+// 任意对话消息变化都必须改变签名；纯 system 或 nil 返回空串（不做无对话续聊）。
 func TestHistoryChainSigStillDetectsRealChanges(t *testing.T) {
 	base := []model.Message{
 		sigTextMsg(model.RoleSystem, "sys"),
@@ -61,22 +61,31 @@ func TestHistoryChainSigStillDetectsRealChanges(t *testing.T) {
 	}
 }
 
-// 端到端：system 变化后 continuationTail 仍应识别续聊尾段。
-func TestContinuationTailMatchesWithChangedSystem(t *testing.T) {
+// 端到端：system 每轮变化不影响续聊匹配；对话历史改动仍拒绝续聊。
+func TestContinuationTailRejectsChangedSystem(t *testing.T) {
 	turn1 := []model.Message{
 		sigTextMsg(model.RoleSystem, "sys 22:00"),
 		sigTextMsg(model.RoleUser, "q1"),
 	}
 	contSig := assistantTextSig("a1")
 	chainSig := historyChainSigWithReply(turn1, "a1")
-	turn2 := []model.Message{
-		sigTextMsg(model.RoleSystem, "sys 22:05 changed"),
+	sameSystem := []model.Message{
+		sigTextMsg(model.RoleSystem, "sys 22:00"),
 		sigTextMsg(model.RoleUser, "q1"),
 		sigTextMsg(model.RoleAssistant, "a1"),
 		sigTextMsg(model.RoleUser, "q2"),
 	}
-	tail, ok := continuationTail(turn2, contSig, chainSig)
-	if !ok || len(tail) != 1 || tail[0].Content[0].Text != "q2" {
-		t.Fatalf("continuationTail = %v, %v; want tail [q2]", tail, ok)
+	if tail, ok := continuationTail(sameSystem, contSig, chainSig); !ok || len(tail) != 1 || tail[0].Content[0].Text != "q2" {
+		t.Fatalf("continuationTail with unchanged system = %v, %v; want tail [q2]", tail, ok)
+	}
+	changedSystem := append([]model.Message(nil), sameSystem...)
+	changedSystem[0] = sigTextMsg(model.RoleSystem, "sys 22:05 changed")
+	if tail, ok := continuationTail(changedSystem, contSig, chainSig); !ok || len(tail) != 1 {
+		t.Fatalf("continuationTail must allow changed system prompt, got tail=%v ok=%v", tail, ok)
+	}
+	changedDialogue := append([]model.Message(nil), sameSystem...)
+	changedDialogue[1] = sigTextMsg(model.RoleUser, "q1 edited")
+	if _, ok := continuationTail(changedDialogue, contSig, chainSig); ok {
+		t.Fatal("continuationTail must reject changed dialogue message")
 	}
 }

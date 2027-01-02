@@ -15,15 +15,15 @@ var NativeBillingZero = map[string]float64{"input_tokens": 0, "cached_tokens": 0
 // BillingFetch 查询会话累计账单。
 type BillingFetch func(ctx context.Context, token, sessionID string) (map[string]float64, bool)
 
-// BillingInject 回灌单轮结算结果：requestID、缓存 token、积分、是否估算。
-type BillingInject func(requestID string, cachedTokens int, credits float64, estimated bool)
+// BillingInject 回灌单轮结算结果：requestID、缓存 token、积分、是否估算、缓存来源标记（cached_inferred）。
+type BillingInject func(requestID string, cachedTokens int, credits float64, estimated bool, cachedInferred int)
 
 // BillingEstimate 上游无增量时估算：账号、本轮 prompt、模型 → (缓存 token, 积分)。
 type BillingEstimate func(accountID string, promptTokens int, model string, completionTokens, cachedTokens int) (int, float64)
 
 // BillingCachedInfer 在账单没上报缓存命中时，用待结算轮次的 token 与积分增量反推缓存 token；
-// prompts/completions 与返回切片一一对应，返回 false 表示不反推。
-type BillingCachedInfer func(accountID, model string, prompts, completions []int, credits float64) ([]int, bool)
+// prompts/completions 与返回切片一一对应，clean 表示高精度积分且未触发 [0,1] 截断（可作缓存率先验），ok=false 表示不反推。
+type BillingCachedInfer func(accountID, model string, prompts, completions []int, credits float64) (vals []int, clean bool, ok bool)
 
 // BillingRound 是一轮请求的计费信息。
 type BillingRound struct {
@@ -66,10 +66,11 @@ type billingState struct {
 }
 
 type billingInjection struct {
-	requestID    string
-	cachedTokens int
-	credits      float64
-	estimated    bool
+	requestID      string
+	cachedTokens   int
+	credits        float64
+	estimated      bool
+	cachedInferred int
 }
 
 // NativeBillingTracker 按轮拆分原生会话账单，参考 native_billing.py。
@@ -210,10 +211,6 @@ func hasUnrecordedRoundLocked(st *billingState) bool {
 		}
 	}
 	return false
-}
-
-func hasEstimatedOffsetLocked(st *billingState) bool {
-	return st != nil && (st.estimatedInput > 0 || st.estimatedCached > 0 || st.estimatedCredits > 0)
 }
 
 func (t *NativeBillingTracker) wakeLocked(st *billingState) {
@@ -502,6 +499,7 @@ func (t *NativeBillingTracker) settleLocked(st *billingState, totals map[string]
 	}
 	// 账单没上报缓存命中（deltaCached=0）时，用同一批轮次的 token 与积分增量反推缓存 token。
 	var inferred []int
+	cachedInferred := 0
 	if deltaCached <= 0 && t.infer != nil {
 		prompts := make([]int, len(rounds))
 		completions := make([]int, len(rounds))
@@ -509,8 +507,12 @@ func (t *NativeBillingTracker) settleLocked(st *billingState, totals map[string]
 			prompts[i] = r.PromptTokens
 			completions[i] = r.CompletionTokens
 		}
-		if vals, ok := t.infer(st.accountID, st.model, prompts, completions, deltaCredits); ok && len(vals) == len(rounds) {
+		if vals, clean, ok := t.infer(st.accountID, st.model, prompts, completions, deltaCredits); ok && len(vals) == len(rounds) {
 			inferred = vals
+			cachedInferred = 1
+			if clean {
+				cachedInferred = 2
+			}
 		}
 	}
 	weightTotal := 0.0
@@ -546,6 +548,7 @@ func (t *NativeBillingTracker) settleLocked(st *billingState, totals map[string]
 		credits := math.Round(deltaCredits*weights[i]/weightTotal*10000) / 10000
 		injections = append(injections, billingInjection{
 			requestID: r.RequestID, cachedTokens: cached, credits: credits, estimated: false,
+			cachedInferred: cachedInferred,
 		})
 		settled[r] = true
 	}
@@ -573,7 +576,7 @@ func (t *NativeBillingTracker) injectAll(items []billingInjection) {
 		if item.requestID == "" {
 			continue
 		}
-		t.inject(item.requestID, item.cachedTokens, item.credits, item.estimated)
+		t.inject(item.requestID, item.cachedTokens, item.credits, item.estimated, item.cachedInferred)
 	}
 }
 

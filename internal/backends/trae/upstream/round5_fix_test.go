@@ -42,7 +42,7 @@ func TestV5AdaptCloudToolCallRoundLimit(t *testing.T) {
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ch := V5Adapt(ctx, server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, map[string]string{}, 0)
+	ch := V5AdaptFull(ctx, server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, map[string]string{}, 0, V5AdaptOptions{})
 	errMsg := ""
 	for ev := range ch {
 		if name, _ := ev["event"].(string); name == "error" {

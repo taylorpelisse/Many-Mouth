@@ -2,6 +2,7 @@ package trae
 
 import (
 	"context"
+	"github.com/many-mouth/many-mouth/internal/core/credit"
 	"testing"
 	"time"
 
@@ -187,5 +188,73 @@ func assertAccountEvent(t *testing.T, p *Provider, accountID, event string) {
 	t.Helper()
 	if got := accountEvents(t, p, accountID, event); len(got) == 0 {
 		t.Fatalf("expected %q event for account %s", event, accountID)
+	}
+}
+
+func TestTraeSnapshotExhaustedManualDisableUntouched(t *testing.T) {
+	p := newTestProvider(t, nil, newTestDB(t))
+	ctx := context.Background()
+	rec := addTestAccount(t, p, "user-snap-manual", time.Now().Unix()+3600)
+	if _, err := credit.Sync(ctx, p.db, credit.ProviderTrae, rec.ID, 50, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.accounts.SetStatus(ctx, rec.ID, account.StatusDisabled, "手动停用", 0); err != nil {
+		t.Fatal(err)
+	}
+	p.MarkSnapshotCreditExhausted(ctx, rec.ID)
+	got, err := p.accounts.Get(ctx, rec.ID)
+	if err != nil || got == nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status != account.StatusDisabled || got.CooldownUntil != 0 || got.StatusReason != "手动停用" {
+		t.Fatalf("manual disable overwritten: %+v", got)
+	}
+}
+
+func TestTraeAttachBillingSnapshotZeroMarksExhausted(t *testing.T) {
+	p := newTestProvider(t, nil, newTestDB(t))
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	// 校准过余额（10 积分）的账号：本地回灌 15 积分把快照 available 扣到负数 -> 直接进用尽停用。
+	rec, err := addTestAccount(t, p, "user-snap-debit", now+3600), error(nil)
+	_ = err
+	if _, err := credit.Sync(ctx, p.db, credit.ProviderTrae, rec.ID, 10, ""); err != nil {
+		t.Fatal(err)
+	}
+	// 未校准过余额的账号：本地回灌产生占位负值 -> 不应停用。
+	rec2 := addTestAccount(t, p, "user-snap-unseeded", now+3600)
+
+	for _, r := range []string{"req-snap-cal", "req-snap-uncal"} {
+		aid := rec.ID
+		if r == "req-snap-uncal" {
+			aid = rec2.ID
+		}
+		if _, err := p.db.Write().ExecContext(ctx,
+			"INSERT INTO usage_events(request_id, account_id, prompt_tokens, cached_tokens, credits, billing_ok, billing_type, created_at) VALUES(?,?,?,?,?,?,?,?)",
+			r, aid, 100, 0, 0, 0, "unknown", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := attachBillingWithHook(p.db, p.MarkSnapshotCreditExhausted, "req-snap-cal", 0, 15, false); err != nil {
+		t.Fatalf("attachBilling cal: %v", err)
+	}
+	if err := attachBillingWithHook(p.db, p.MarkSnapshotCreditExhausted, "req-snap-uncal", 0, 15, false); err != nil {
+		t.Fatalf("attachBilling uncal: %v", err)
+	}
+
+	got, err := p.accounts.Get(ctx, rec.ID)
+	if err != nil || got == nil {
+		t.Fatal(err)
+	}
+	if got.Status != account.StatusDisabled || got.CooldownUntil <= now {
+		t.Fatalf("calibrated zero account not disabled: status=%q cooldown=%d", got.Status, got.CooldownUntil)
+	}
+	got2, err := p.accounts.Get(ctx, rec2.ID)
+	if err != nil || got2 == nil {
+		t.Fatal(err)
+	}
+	if got2.Status != account.StatusActive {
+		t.Fatalf("uncalibrated placeholder debit disabled account: status=%q", got2.Status)
 	}
 }

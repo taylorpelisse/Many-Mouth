@@ -293,6 +293,9 @@ func (p *Provider) refreshAccountCreditsWith(ctx context.Context, rec account.Re
 		log.Printf("[%s] credit sync failed for %s: %v", providerID, rec.ID, err)
 		return false, err.Error()
 	}
+	if billing.Available <= 0 {
+		p.MarkSnapshotCreditExhausted(ctx, rec.ID)
+	}
 	_ = p.accounts.LogEvent(ctx, rec.ID, "credit_refresh_ok", fmt.Sprintf("剩余积分 %s", formatCredits(billing.Available)))
 	return true, ""
 }
@@ -485,10 +488,20 @@ func (p *Provider) applyEstimatedUsageBilling(ctx context.Context, requestID str
 		deltaCredits, now, day, usageProvider); err != nil {
 		return false
 	}
+	exhausted := false
 	if deltaCredits > 0 && accountID != "" {
 		if err := credit.DebitTx(ctx, tx, credit.NormalizeProvider(prov), accountID, deltaCredits, requestID); err != nil {
 			return false
 		}
+		if avail, calibrated, err := credit.SnapshotAvailableTx(ctx, tx, prov, accountID); err == nil && calibrated && avail <= 0 {
+			exhausted = true
+		}
 	}
-	return tx.Commit() == nil
+	if tx.Commit() != nil {
+		return false
+	}
+	if exhausted {
+		p.MarkSnapshotCreditExhausted(context.Background(), accountID)
+	}
+	return true
 }

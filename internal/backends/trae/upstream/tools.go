@@ -15,10 +15,9 @@ import (
 )
 
 const (
-	ToolStartMarker    = "<trae_mouth_tool_call>"
-	ToolEndMarker      = "</trae_mouth_tool_call>"
-	LegacyCallPrefix   = "[client tool call]"
-	MaxToolSchemaChars = 48000
+	ToolStartMarker  = "<trae_mouth_tool_call>"
+	ToolEndMarker    = "</trae_mouth_tool_call>"
+	LegacyCallPrefix = "[client tool call]"
 )
 
 // ParsedToolCall 是从模型输出中解析出的工具调用。
@@ -296,21 +295,6 @@ func indexInCodeRangesFold(text, pattern string, ranges []codeRange) int {
 		}
 		offset = idx + len(lowerPattern)
 	}
-}
-
-// regexOutsideCode 查找正则匹配，跳过起点落在代码区域内的匹配。
-func regexOutsideCode(re *regexp.Regexp, text string, ranges []codeRange) [][]int {
-	matches := re.FindAllStringIndex(text, -1)
-	if len(ranges) == 0 {
-		return matches
-	}
-	out := make([][]int, 0, len(matches))
-	for _, m := range matches {
-		if !inCodeRange(ranges, m[0]) {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 func nativeCallArguments(raw any) map[string]any {
@@ -1016,193 +1000,6 @@ func (a *TextAccumulator) AddDelta(fragment string) string {
 	return fragment
 }
 
-// ToolDefinitions 将 IR 工具定义转成标准结构。
-func ToolDefinitions(tools []model.Tool) []map[string]any {
-	out := make([]map[string]any, 0, len(tools))
-	for _, tool := range tools {
-		name := strings.TrimSpace(tool.Function.Name)
-		if name == "" {
-			continue
-		}
-		params := map[string]any{}
-		if len(tool.Function.Parameters) > 0 {
-			_ = json.Unmarshal(tool.Function.Parameters, &params)
-		}
-		out = append(out, map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name": name, "description": tool.Function.Description, "parameters": params,
-			},
-		})
-	}
-	return out
-}
-
-// compactToolSignature 压缩单个工具 schema，参考 ide_chat.py _compact_tool_signature。
-func compactToolSignature(def map[string]any) map[string]any {
-	function, _ := def["function"].(map[string]any)
-	if function == nil {
-		function = def
-	}
-	parameters, _ := function["parameters"].(map[string]any)
-	properties, _ := parameters["properties"].(map[string]any)
-	fields := map[string]any{}
-	for name, rawHint := range properties {
-		hint, ok := rawHint.(map[string]any)
-		if !ok {
-			fields[name] = map[string]any{"type": "string"}
-			continue
-		}
-		compact := map[string]any{}
-		valueType, hasType := hint["type"]
-		if _, ok := valueType.(string); ok {
-			compact["type"] = valueType
-		} else if _, ok := valueType.([]any); ok {
-			compact["type"] = valueType
-		}
-		if enum, ok := hint["enum"].([]any); ok && len(enum) <= 20 {
-			compact["enum"] = enum
-		}
-		if hasType && valueType == "array" {
-			if items, ok := hint["items"].(map[string]any); ok {
-				if itemType, ok := items["type"].(string); ok {
-					compact["items"] = map[string]any{"type": itemType}
-				}
-			}
-		}
-		if len(compact) == 0 {
-			compact = map[string]any{"type": "string"}
-		}
-		fields[name] = compact
-	}
-	desc, _ := function["description"].(string)
-	if runes := []rune(desc); len(runes) > 240 {
-		desc = string(runes[:240])
-	}
-	sigParams := map[string]any{"type": "object", "properties": fields}
-	if required, ok := parameters["required"].([]any); ok {
-		list := make([]string, 0, len(required))
-		for _, item := range required {
-			if s, ok := item.(string); ok {
-				list = append(list, s)
-			}
-		}
-		sigParams["required"] = list
-	}
-	name, _ := function["name"].(string)
-	return map[string]any{"name": name, "description": desc, "parameters": sigParams}
-}
-
-// toolPromptPayload 生成工具清单 JSON；超出预算时按优先级压成紧凑签名，
-// 参考 ide_chat.py _tool_prompt_payload。
-func toolPromptPayload(definitions []map[string]any) (string, bool, int) {
-	full, _ := json.Marshal(definitions)
-	budget := MaxToolSchemaChars
-	if budget < 2048 {
-		budget = 2048
-	}
-	if len([]rune(string(full))) <= budget {
-		return string(full), false, 0
-	}
-	var names []string
-	for _, def := range definitions {
-		function, _ := def["function"].(map[string]any)
-		if function == nil {
-			function = def
-		}
-		if name, _ := function["name"].(string); name != "" {
-			names = append(names, name)
-		}
-	}
-	discovery := map[string]bool{"tool_search": true, "search_tools": true, "list_tools": true, "plugin_search": true, "environment": true, "get_environment": true}
-	execution := map[string]bool{"shell": true, "shell_exec": true, "exec": true, "exec_command": true, "download": true, "download_file": true, "write": true, "write_file": true, "file_write": true, "edit": true, "edit_file": true, "apply_patch": true, "read": true, "read_file": true}
-	priority := func(sig map[string]any) int {
-		name, _ := sig["name"].(string)
-		lowered := strings.ToLower(name)
-		basename := lowered
-		if idx := strings.LastIndex(lowered, "__"); idx >= 0 {
-			basename = lowered[idx+2:]
-		}
-		if discovery[lowered] || discovery[basename] {
-			return 0
-		}
-		if execution[lowered] || execution[basename] {
-			return 1
-		}
-		return 2
-	}
-	signatures := make([]map[string]any, 0, len(definitions))
-	for _, def := range definitions {
-		signatures = append(signatures, compactToolSignature(def))
-	}
-	sort.SliceStable(signatures, func(i, j int) bool { return priority(signatures[i]) < priority(signatures[j]) })
-	selected := []any{}
-	for _, sig := range signatures {
-		candidate := map[string]any{
-			"available_tools":    names,
-			"signatures":         append(append([]any{}, selected...), sig),
-			"omitted_signatures": len(signatures) - len(selected) - 1,
-		}
-		raw, _ := json.Marshal(candidate)
-		if len([]rune(string(raw))) > budget {
-			continue
-		}
-		selected = append(selected, sig)
-	}
-	payload := map[string]any{
-		"available_tools":    names,
-		"signatures":         selected,
-		"omitted_signatures": len(signatures) - len(selected),
-	}
-	raw, _ := json.Marshal(payload)
-	return string(raw), true, len(signatures) - len(selected)
-}
-
-// BuildToolPrompt 构造文本桥工具提示词，参考 ide_chat.py build_tool_prompt。
-func BuildToolPrompt(tools []model.Tool, toolChoice string, parallelToolCalls *bool) string {
-	return BuildToolPromptWithName(tools, toolChoice, "", parallelToolCalls)
-}
-
-// BuildToolPromptWithName 同 BuildToolPrompt，额外支持 tool_choice 指定单个函数。
-func BuildToolPromptWithName(tools []model.Tool, toolChoice, toolChoiceName string, parallelToolCalls *bool) string {
-	defs := ToolDefinitions(tools)
-	if len(defs) == 0 || toolChoice == "none" {
-		return ""
-	}
-	payload, compacted, omitted := toolPromptPayload(defs)
-	schemaLabel := "Available tools (JSON):"
-	if compacted {
-		schemaLabel = "Available tools and compact input signatures (JSON). The full schema catalog exceeded the prompt budget"
-		if omitted > 0 {
-			schemaLabel += fmt.Sprintf("; %d signature(s) are name-only. Use an available tool_search/plugin discovery tool before guessing arguments", omitted)
-		}
-		schemaLabel += ":"
-	}
-	lines := []string{
-		"You can call client tools. They execute on the caller's machine and are not server functions.",
-		schemaLabel,
-		payload,
-		"To call one or more tools, output only blocks in this exact format and no prose:",
-		"<tool_call><function=tool_name><parameter=arg_name>value</parameter></function></tool_call>",
-		"Use an exact declared tool name and write one <parameter> tag per argument. String values are plain text; object and array values are written as JSON inside the tag.",
-		"The client assigns call ids; do not invent ids.",
-		"Keep argument values as plain content: never put tool-call tags or markup inside a value, and describe such markup in words instead.",
-		"Wait for the client tool result before continuing. Never claim a client file operation succeeded without a matching tool result.",
-		"Lines starting with 'Client tool history' or '[client tool call]' are records of calls that already ran. Never echo, copy, or describe them as a new call.",
-		"If another tool is needed, emit another tool-call block now instead of writing text such as 'Now calling ...'.",
-		"Do not repeat a tool call whose result is already present in the conversation.",
-	}
-	if toolChoice == "required" {
-		lines = append(lines, "Tool choice is required: call an available client tool now.")
-	} else if toolChoiceName != "" {
-		lines = append(lines, fmt.Sprintf("Tool choice requires the client tool named %s.", toolChoiceName))
-	}
-	if parallelToolCalls != nil && !*parallelToolCalls {
-		lines = append(lines, "Request at most one tool per turn.")
-	}
-	return strings.Join(lines, "\n")
-}
-
 // NormalizeToolArguments 修复常见工具参数错误，参考 ide_chat.py normalize_tool_arguments。
 func NormalizeToolArguments(name string, arguments any, schema map[string]any, strict bool) (map[string]any, error) {
 	args := map[string]any{}
@@ -1413,24 +1210,6 @@ func coerceToolValue(value any, schema map[string]any, name string) (any, error)
 	return value, nil
 }
 
-// TruncateToolResult 按头尾裁剪超长工具结果。
-func TruncateToolResult(text string, limit int) string {
-	if limit <= 0 || len([]rune(text)) <= limit {
-		return text
-	}
-	runes := []rune(text)
-	head := int(float64(limit) * 0.6)
-	if head < 1 {
-		head = 1
-	}
-	tail := limit - head
-	if tail < 1 {
-		tail = 1
-	}
-	note := fmt.Sprintf("\n...[tool result truncated: %d chars total; showing first %d and last %d; request a narrower range or offset for the missing part]...\n", len(runes), head, tail)
-	return string(runes[:head]) + note + string(runes[len(runes)-tail:])
-}
-
 // ClipToolResult 按字节截断并保留头尾（用于原生 commit 回灌）。
 func ClipToolResult(text, callID string) (string, bool) {
 	if len(text) <= 15000 {
@@ -1465,61 +1244,4 @@ func reverseString(s string) string {
 		r[i], r[j] = r[j], r[i]
 	}
 	return string(r)
-}
-
-func renderXMLParameterText(text string, limit int) string {
-	runes := []rune(text)
-	if len(runes) > limit {
-		text = string(runes[:limit]) + fmt.Sprintf("…[%d chars]", len(runes))
-	}
-	return strings.ReplaceAll(text, "</parameter>", "<\\/parameter>")
-}
-
-// RenderArgumentsXML 把参数对象渲染成 <parameter=...> 串。
-func RenderArgumentsXML(arguments any, limit int) string {
-	if limit <= 0 {
-		limit = 2000
-	}
-	if s, ok := arguments.(string); ok {
-		node, err := parseOrderedJSON([]byte(s))
-		if err != nil || node == nil || node.kind != '{' {
-			return ""
-		}
-		var b strings.Builder
-		for _, key := range node.keys {
-			child := node.obj[key]
-			var text string
-			if child != nil && child.kind == 's' {
-				text = child.str
-			} else {
-				text = renderOrderedJSONNode(child)
-			}
-			text = renderXMLParameterText(text, limit)
-			fmt.Fprintf(&b, "<parameter=%s>%s</parameter>", key, text)
-		}
-		return b.String()
-	}
-	m, ok := arguments.(map[string]any)
-	if !ok {
-		return ""
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, key := range keys {
-		value := m[key]
-		var text string
-		if s, ok := value.(string); ok {
-			text = s
-		} else {
-			raw, _ := json.Marshal(value)
-			text = string(raw)
-		}
-		text = renderXMLParameterText(text, limit)
-		fmt.Fprintf(&b, "<parameter=%s>%s</parameter>", key, text)
-	}
-	return b.String()
 }

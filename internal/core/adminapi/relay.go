@@ -413,6 +413,7 @@ func handleRelayLogs(w http.ResponseWriter, r *http.Request, p RelayProvider, de
 				"context_window": relayInt(row["context_window"]), "billing_type": relayStr(row["billing_type"]),
 				"charge_type": relayChargeType(endpoint), "tools_used": false, "tool_calls": relayInt(row["tool_calls"]),
 				"transport": relayStr(row["transport"]), "truncated": false, "context_compacted": false,
+				"context_gateway_compacted": false, "context_trimmed": false,
 			})
 		}
 	}

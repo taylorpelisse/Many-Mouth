@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net/http"
@@ -312,13 +313,6 @@ func (p *Provider) importAccount(ctx context.Context, imported *account.Imported
 	return result, nil
 }
 
-func importRegisterDelay(count int) time.Duration {
-	if count <= 2 {
-		return 0
-	}
-	return time.Duration(1000+rand.Intn(4001)) * time.Millisecond
-}
-
 // importRegisterDelayWithSettings 按设置的账号间隔与随机抖动计算批量导入注册前的等待。
 func importRegisterDelayWithSettings(count, base, jitter int) time.Duration {
 	if count <= 2 {
@@ -615,6 +609,21 @@ func (p *Provider) RefreshAccountCredits(ctx context.Context, accountID string) 
 	return result, nil
 }
 
+// MarkSnapshotCreditExhausted 在积分快照可用余额归零时直接把账号置为「积分用尽」停用（用尽·仅签到），
+// 冷却秒数取通用积分耗尽冻结设置，与上游刷新余额为 0 的处理一致；手动停用、待重登等状态不受影响。
+func (p *Provider) MarkSnapshotCreditExhausted(ctx context.Context, accountID string) {
+	if p == nil || p.accounts == nil || accountID == "" {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if p.db != nil {
+		_ = credit.SetZero(cctx, p.db, credit.ProviderTrae, accountID)
+	}
+	cooldown := int64(p.cfg.CreditExhaustedCooldownFor(providerID))
+	_ = p.accounts.MarkCreditsExhaustedIfZero(cctx, accountID, 0, cooldown)
+}
+
 // TestAccount 测试账号可用性（原生 IDE/SOLO 配置）。
 func (p *Provider) TestAccount(ctx context.Context, accountID string) (map[string]any, error) {
 	rec, err := p.accounts.Get(ctx, accountID)
@@ -750,40 +759,6 @@ func (p *Provider) AccountModels(ctx context.Context, accountID string) ([]model
 }
 
 // --- 目录 ---
-
-func (p *Provider) catalogRefreshForAccount(ctx context.Context, rec *account.AccountRecord) (map[string]any, error) {
-	secrets, err := p.accounts.Secrets(ctx, rec.ID)
-	if err != nil || secrets.Token == "" {
-		return nil, errors.New("account has no token")
-	}
-	device, _ := p.accounts.Device(ctx, rec.ID)
-	if device == nil {
-		d := p.buildDevice(rec.UserID)
-		device = &d
-	}
-	payload := upstream.FetchCatalog(ctx, p.endpoints, secrets.Token, rec.UserID, *device, upstream.CatalogFetchOptions{
-		IncludeIDE: true, Client: p.client, Config: p.cfg,
-	})
-	if p.catalogCache != nil {
-		ideGroups := map[string]any{}
-		modelCount := 0
-		for key, group := range payload["groups"].(map[string]any) {
-			if key != "remote" && key != "work" {
-				ideGroups[key] = group
-				if gm, ok := group.(map[string]any); ok {
-					modelCount += intValue(gm["model_count"])
-				}
-			}
-		}
-		if len(ideGroups) > 0 {
-			p.catalogCache.Put(ctx, upstream.IDEScope, map[string]any{
-				"groups": ideGroups, "fetched_at": payload["fetched_at"], "model_count": modelCount,
-				"version_codes": p.catalogVersionCodes(), "errors": normalizeCatalogErrors(payload["errors"]),
-			}, rec.ID)
-		}
-	}
-	return payload, nil
-}
 
 // RefreshCatalog 主动拉取模型目录并写入快照。
 func (p *Provider) RefreshCatalog(ctx context.Context, force bool) (map[string]any, error) {
@@ -1320,7 +1295,7 @@ func (s *accountReleasingStream) Close() error {
 	return err
 }
 
-// PlaygroundToolProbe 用文本桥验证模型能否正确发起工具调用。
+// PlaygroundToolProbe 通过探测对话验证模型能否正确发起工具调用。
 func (p *Provider) PlaygroundToolProbe(ctx context.Context, modelID, prompt string, accountID string) (map[string]any, error) {
 	if prompt == "" {
 		prompt = "请调用 echo 工具，参数 text 为 hello。"
@@ -1344,7 +1319,7 @@ func (p *Provider) PlaygroundToolProbe(ctx context.Context, modelID, prompt stri
 	for {
 		ev, err := stream.Next(ctx)
 		if err != nil {
-			if errors.Is(err, model.ErrStreamDone) || strings.Contains(err.Error(), "EOF") {
+			if errors.Is(err, model.ErrStreamDone) || errors.Is(err, io.EOF) {
 				break
 			}
 			return nil, err
@@ -1405,7 +1380,7 @@ func (p *Provider) PlaygroundProbe1M(ctx context.Context, modelID, accountID str
 	for {
 		ev, err := stream.Next(ctx)
 		if err != nil {
-			if errors.Is(err, model.ErrStreamDone) || strings.Contains(err.Error(), "EOF") {
+			if errors.Is(err, model.ErrStreamDone) || errors.Is(err, io.EOF) {
 				break
 			}
 			return nil, err

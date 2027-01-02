@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -28,27 +27,22 @@ type pendingTool struct {
 }
 
 // postProcessStream 包装 provider 事件流：
-// 1) 工具调用头与参数增量即时转发，仅对未增量流式下发的 final 参数做 schema 校验与修复；
+// 1) 工具调用头与参数增量按序转发：等 id 与 name 齐备后再下发调用头，随后补发缓存的参数增量，
+//    收尾时合并 Done 携带的尾部分片或全量快照，避免参数丢失或重复；
 // 2) 纯思考无正文时按 reasoning_as_content 把 reasoning 镜像为正文；
 // 3) 处理排队事件（request_wait_in_queue / queue_continue）。
+// 网关不按 schema 改写参数、不裁决工具调用是否合规，这类转译由各后端自己的协议层负责。
 type postProcessStream struct {
 	inner          model.ChatStream
 	reasoningAs    bool
-	strictToolArgs bool
-	toolsExpected  bool
-	toolsRequired  bool
-	schemas        map[string]any
 	pending        map[int]*pendingTool
 	finished       map[int]bool
-	lowerNames     map[string]string
-	dropped        map[int]bool
 	order          []int
 	queue          []model.ChatEvent
 	reasoning      strings.Builder
 	finishReason   string
 	emittedText    bool
 	emittedTool    bool
-	invalidArgs    bool
 	failed         bool
 	done           bool
 	queueNotice    bool
@@ -57,52 +51,16 @@ type postProcessStream struct {
 	usageSessionID string
 }
 
-func newPostProcessStream(req *model.ChatRequest, inner model.ChatStream, cfg *config.Config, web bool) *postProcessStream {
+func newPostProcessStream(req *model.ChatRequest, inner model.ChatStream, cfg *config.Config) *postProcessStream {
 	reasoningAs := true
-	strict := true
 	if cfg != nil {
 		reasoningAs = cfg.ReasoningAsContent
 	}
-	s := &postProcessStream{
-		inner: inner, reasoningAs: reasoningAs, strictToolArgs: strict,
-		pending: map[int]*pendingTool{}, finished: map[int]bool{}, dropped: map[int]bool{},
-		schemas: map[string]any{}, lowerNames: map[string]string{},
+	return &postProcessStream{
+		inner: inner, reasoningAs: reasoningAs,
+		pending: map[int]*pendingTool{}, finished: map[int]bool{},
 		queueNotice: req != nil && req.Stream,
 	}
-	if req == nil {
-		return s
-	}
-	if !web {
-		lowerCount := map[string]int{}
-		for _, tool := range req.Tools {
-			name := strings.TrimSpace(tool.Function.Name)
-			if name != "" {
-				lowerCount[strings.ToLower(name)]++
-				s.lowerNames[strings.ToLower(name)] = name
-			}
-		}
-		for k, n := range lowerCount {
-			if n > 1 {
-				delete(s.lowerNames, k)
-			}
-		}
-		for _, tool := range req.Tools {
-			name := strings.TrimSpace(tool.Function.Name)
-			if name == "" {
-				continue
-			}
-			var schema any
-			if len(tool.Function.Parameters) > 0 {
-				if json.Unmarshal(tool.Function.Parameters, &schema) != nil {
-					schema = nil
-				}
-			}
-			s.schemas[name] = schema
-		}
-		s.toolsExpected = len(req.Tools) > 0 && (req.ToolChoice == nil || req.ToolChoice.Mode != "none")
-		s.toolsRequired = s.toolsExpected && req.ToolChoice != nil && req.ToolChoice.Mode == "required"
-	}
-	return s
 }
 
 func (s *postProcessStream) Next(ctx context.Context) (model.ChatEvent, error) {
@@ -139,7 +97,10 @@ func (s *postProcessStream) handle(ev model.ChatEvent) {
 		}
 	case model.EventReasoningDelta:
 		if ev.Reasoning != "" {
-			s.reasoning.WriteString(ev.Reasoning)
+			// Synthetic 是网关给客户端看的提示（如排队/压缩中），绝不计入真实推理正文或回退正文。
+			if !ev.Synthetic {
+				s.reasoning.WriteString(ev.Reasoning)
+			}
 			s.queue = append(s.queue, ev)
 		}
 	case model.EventToolCallDelta, model.EventToolCallDone:
@@ -174,18 +135,9 @@ func (s *postProcessStream) handle(ev model.ChatEvent) {
 	}
 }
 
-// allowedTool 判断工具是否在本次请求声明范围内。
-func (s *postProcessStream) allowedTool(name string) bool {
-	if len(s.schemas) > 0 {
-		_, ok := s.schemas[name]
-		return ok
-	}
-	return s.toolsExpected
-}
-
 func (s *postProcessStream) handleTool(ev model.ChatEvent) {
 	tc := ev.ToolCall
-	if tc == nil || s.dropped[tc.Index] || s.finished[tc.Index] {
+	if tc == nil || s.finished[tc.Index] {
 		return
 	}
 	item := s.pending[tc.Index]
@@ -198,19 +150,9 @@ func (s *postProcessStream) handleTool(ev model.ChatEvent) {
 		item.id = tc.ID
 	}
 	if tc.Name != "" {
-		name := tc.Name
-		if canon, ok := s.lowerNames[strings.ToLower(name)]; ok {
-			name = canon
-		}
-		item.name = name
+		item.name = tc.Name
 	}
-	if item.name != "" && !s.allowedTool(item.name) {
-		s.dropped[tc.Index] = true
-		delete(s.pending, tc.Index)
-		return
-	}
-	isDone := tc.Done || ev.Type == model.EventToolCallDone
-	if isDone {
+	if tc.Done || ev.Type == model.EventToolCallDone {
 		s.finishTool(tc.Index, item, tc.Arguments)
 		return
 	}
@@ -251,7 +193,7 @@ func (s *postProcessStream) finishTool(index int, item *pendingTool, finalArgs s
 	}
 	item.done = true
 	s.finished[index] = true
-	if item.name == "" || !s.allowedTool(item.name) {
+	if item.name == "" {
 		delete(s.pending, index)
 		return
 	}
@@ -266,8 +208,15 @@ func (s *postProcessStream) finishTool(index int, item *pendingTool, finalArgs s
 			item.args.WriteString(finalArgs)
 		}
 	}
-	if item.streamed {
-		raw := item.args.String()
+	raw := item.args.String()
+	if raw == "" {
+		raw = "{}"
+	}
+	if item.id == "" {
+		sum := sha256.Sum256([]byte(item.name + "\x00" + strconv.Itoa(index) + "\x00" + raw))
+		item.id = "call_" + hex.EncodeToString(sum[:])[:24]
+	}
+	if item.opened {
 		if len(raw) > item.emitted {
 			s.queue = append(s.queue, model.ChatEvent{
 				Type:     model.EventToolCallDelta,
@@ -283,46 +232,16 @@ func (s *postProcessStream) finishTool(index int, item *pendingTool, finalArgs s
 		})
 		return
 	}
-	if item.id == "" {
-		sum := sha256.Sum256([]byte(item.name + "\x00" + strconv.Itoa(index) + "\x00" + item.args.String()))
-		item.id = "call_" + hex.EncodeToString(sum[:])[:24]
-	}
-	rawArgs := item.args.String()
-	if rawArgs == "" {
-		rawArgs = "{}"
-	}
-	schema := s.schemas[item.name]
-	var argsInput any = rawArgs
-	if schema == nil && len(s.schemas) == 0 {
-		var parsed any
-		if json.Unmarshal([]byte(rawArgs), &parsed) == nil {
-			if _, ok := parsed.(map[string]any); ok {
-				argsInput = parsed
-			} else if !s.strictToolArgs {
-				argsInput = parsed
-			}
-		}
-	}
-	normalized, err := normalizeToolArguments(item.name, argsInput, schema, s.strictToolArgs)
-	if err != nil {
-		s.invalidArgs = true
-		delete(s.pending, index)
-		return
-	}
-	argsText, err := marshalCompact(normalized)
-	if err != nil {
-		argsText = rawArgs
-	}
+	// 从未增量下发过（后端一次性给出完整参数）：调用头与参数合并在一个 Done 事件里下发。
 	s.emittedTool = true
-	tc := &model.ToolCallDelta{Index: index, Arguments: argsText, Done: true}
-	// 调用头已在 flushTool 下发过时只补参数，避免客户端把 id/name 重复拼接两遍。
-	if !item.opened {
-		tc.ID = item.id
-		tc.Name = item.name
-		item.opened = true
-	}
+	item.opened = true
 	delete(s.pending, index)
-	s.queue = append(s.queue, model.ChatEvent{Type: model.EventToolCallDelta, ToolCall: tc})
+	s.queue = append(s.queue, model.ChatEvent{
+		Type: model.EventToolCallDelta,
+		ToolCall: &model.ToolCallDelta{
+			Index: index, ID: item.id, Name: item.name, Arguments: raw, Done: true,
+		},
+	})
 }
 
 func (s *postProcessStream) finalize() {
@@ -336,51 +255,18 @@ func (s *postProcessStream) finalize() {
 		return
 	}
 	reasoning := s.reasoning.String()
-	if s.toolsRequired && !s.emittedTool && !s.failed {
-		s.queue = append(s.queue, model.ChatEvent{Type: model.EventError, Err: modelOutputError("tool_required", "model did not call a required tool")})
-		s.failed = true
-		return
-	}
 	if s.reasoningAs && !s.emittedTool && !s.emittedText && strings.TrimSpace(reasoning) != "" {
-		if s.toolsExpected {
-			s.queue = append(s.queue, model.ChatEvent{Type: model.EventError, Err: modelOutputError("reasoning_only", "model returned reasoning but no tool call")})
-			s.failed = true
-			return
-		}
 		s.emittedText = true
 		s.queue = append(s.queue, model.ChatEvent{Type: model.EventTextDelta, Text: reasoning})
 	}
-	if s.invalidArgs && !s.emittedTool && !s.emittedText {
-		s.queue = append(s.queue, model.ChatEvent{Type: model.EventError, Err: modelOutputError("tool_call_failed", "model returned a tool call with invalid arguments")})
-		s.failed = true
-		return
-	}
-	if s.toolsExpected && !s.emittedTool && !s.emittedText && strings.TrimSpace(reasoning) == "" && !s.failed {
-		s.queue = append(s.queue, model.ChatEvent{Type: model.EventError, Err: modelOutputError("empty_response", "model returned neither text nor a tool call")})
-		s.failed = true
-		return
-	}
 	reason := s.finishReason
-	if s.emittedTool && reason != "length" && reason != "content_filter" && !s.truncated {
-		reason = "tool_calls"
-	}
 	if s.truncated && (reason == "" || reason == "stop" || reason == "tool_calls") {
-		reason = "length"
-	} else if s.invalidArgs && (reason == "" || reason == "stop") {
 		reason = "length"
 	}
 	if reason == "" {
 		reason = "stop"
 	}
 	s.queue = append(s.queue, model.ChatEvent{Type: model.EventFinish, FinishReason: reason, Truncated: s.truncated})
-}
-
-// modelOutputError 构造模型输出类错误：账号本身无故障，不应冷却。
-func modelOutputError(code, message string) *model.APIError {
-	apiErr := model.NewAPIError(http.StatusBadGateway, code, message)
-	fault := false
-	apiErr.AccountFault = &fault
-	return apiErr
 }
 
 func (s *postProcessStream) Close() error {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -63,6 +62,7 @@ type Router struct {
 	opts  RouterOptions
 
 	mu             sync.Mutex
+	pickMu         sync.Mutex
 	inflight       map[string]int
 	rows           map[string][]int64
 	cursors        map[string]int
@@ -211,13 +211,6 @@ func (r *Router) Configure(opts RouterOptions) {
 	}
 }
 
-func (r *Router) now() int64 {
-	if r.opts.Now != nil {
-		return r.opts.Now()
-	}
-	return time.Now().Unix()
-}
-
 // FilterCandidates 按白名单、排除列表、状态与 model_requests_enabled 过滤候选账号。
 // 冷却已到期的账号视为 active，并通过第二个返回值告知调用方需要回写状态。
 func FilterCandidates(records []AccountRecord, allowed, excluded map[string]struct{}, now int64) ([]AccountRecord, []string) {
@@ -262,7 +255,7 @@ func (r *Router) Active(ctx context.Context, allowed map[string]struct{}) ([]Acc
 	if err != nil {
 		return nil, err
 	}
-	candidates, reactivated := FilterCandidates(records, allowed, nil, r.now())
+	candidates, reactivated := FilterCandidates(records, allowed, nil, r.opts.Now())
 	for _, id := range reactivated {
 		_ = r.store.SetStatus(ctx, id, StatusActive, "", 0)
 	}
@@ -308,7 +301,7 @@ func (r *Router) Pick(ctx context.Context, policy model.PickPolicy) (*AccountRec
 		}
 		records = filtered
 	}
-	candidates, reactivated := FilterCandidates(records, allowed, excluded, r.now())
+	candidates, reactivated := FilterCandidates(records, allowed, excluded, r.opts.Now())
 	for _, id := range reactivated {
 		_ = r.store.SetStatus(ctx, id, StatusActive, "", 0)
 	}
@@ -377,12 +370,15 @@ func (r *Router) Pick(ctx context.Context, policy model.PickPolicy) (*AccountRec
 			break
 		}
 	}
-	// 全部满并发：退回最空闲账号
+	// 全部满并发：退回按容量比例最不拥挤的账号（原始 inflight 最小口径会让容量 1 的账号被反复压）。
 	if inflight[chosen.ID] >= concurrencyOf(chosen, r.store.DefaultConcurrency()) {
 		chosen = ordered[0]
+		bestScore := inflight[chosen.ID] * 1000 / concurrencyOf(chosen, r.store.DefaultConcurrency())
 		for _, rec := range ordered[1:] {
-			if inflight[rec.ID] < inflight[chosen.ID] {
+			score := inflight[rec.ID] * 1000 / concurrencyOf(rec, r.store.DefaultConcurrency())
+			if score < bestScore {
 				chosen = rec
+				bestScore = score
 			}
 		}
 	}
@@ -401,6 +397,40 @@ func (r *Router) Pick(ctx context.Context, policy model.PickPolicy) (*AccountRec
 	return &chosen, nil
 }
 
+// PickAndAcquire 在同一把选号锁内完成选号与在途占用：避免突发并发时多个请求读到同一份旧 inflight 快照
+// （或同样的游标）把同一账号打到超过并发上限。调用方需对应 Release。
+func (r *Router) PickAndAcquire(ctx context.Context, policy model.PickPolicy) (*AccountRecord, error) {
+	if r == nil {
+		return nil, ErrNoAccount
+	}
+	r.pickMu.Lock()
+	defer r.pickMu.Unlock()
+	rec, err := r.Pick(ctx, policy)
+	if err != nil {
+		return nil, err
+	}
+	r.Acquire(ctx, rec.ID)
+	return rec, nil
+}
+
+// boundStillUsable 判断当前粘性绑定的账号是否仍可用（状态正常、允许接模型请求、余额未耗尽）。
+// 只有原绑定账号不可用时才允许其他账号改绑粘性；并发溢出的临时选号不得抢走粘性。
+func (r *Router) boundStillUsable(ctx context.Context, accountID string) bool {
+	if r == nil || r.store == nil || accountID == "" {
+		return false
+	}
+	rec, err := r.store.Get(ctx, accountID)
+	if err != nil || rec == nil || rec.Status != StatusActive || !rec.ModelRequestsEnabled {
+		return false
+	}
+	if bal := r.store.AccountCreditBalance(ctx, accountID); bal != nil {
+		if *bal <= 0 || (r.opts.MinCredits > 0 && *bal < r.opts.MinCredits) {
+			return false
+		}
+	}
+	return true
+}
+
 // BindConversation 记录会话粘性绑定；调用方应在上游请求成功后再调用。
 // 绑定同时会把该账号记入对话的“曾绑定账号”集合，用于 MaxConversationAccounts 上限判断。
 func (r *Router) BindConversation(ctx context.Context, conversationKey, accountID string) {
@@ -409,17 +439,25 @@ func (r *Router) BindConversation(ctx context.Context, conversationKey, accountI
 	}
 	var purge int64
 	if r.opts.AffinityTTL > 0 {
-		purge = r.now() - r.opts.AffinityTTL
+		purge = r.opts.Now() - r.opts.AffinityTTL
 	}
-	_ = r.store.BindConversationAccount(ctx, conversationKey, accountID, purge)
-	// 只在“未超上限”或“该账号本就在集合内”时把它记入曾绑定集合：
-	// 达到上限后新账号不再进入集合，也就不会形成新的粘性。
+	// 已粘在另一个账号上：只有原绑定已过期或该账号已不可用（冷却/停用/余额耗尽）才允许改绑。
+	// 并发溢出到其他账号的请求成功回来时不得改绑，否则一次溢出就永久换号并丢掉原账号的续聊上下文。
+	if bound, updatedAt, ok := r.store.ConversationAffinity(ctx, conversationKey); ok && bound != "" && bound != accountID {
+		expired := r.opts.AffinityTTL > 0 && r.opts.Now()-updatedAt > r.opts.AffinityTTL
+		if !expired && r.boundStillUsable(ctx, bound) {
+			return
+		}
+	}
+	// 达到 MaxConversationAccounts 上限后，新账号不再形成粘性：连粘性行也不写，
+	// 避免出现“粘性指向一个不承认的账号、下轮又被忽略”的空转。
 	if max := r.opts.MaxConversationAccounts; max > 0 {
 		if r.store.ConversationBoundAccounts(ctx, conversationKey) >= max &&
 			!r.store.ConversationHasBoundAccount(ctx, conversationKey, accountID) {
 			return
 		}
 	}
+	_ = r.store.BindConversationAccount(ctx, conversationKey, accountID, purge)
 	_ = r.store.RecordConversationAccount(ctx, conversationKey, accountID, purge)
 }
 
@@ -446,7 +484,7 @@ func (r *Router) affinityOrRotate(ctx context.Context, conversationKey string) s
 	if !ok {
 		return ""
 	}
-	now := r.now()
+	now := r.opts.Now()
 	// 续聊开启时粘性只在两种情况下断开：超过 AffinityTTL 没有新请求，或绑定账号余额已耗尽。
 	// 不按“空闲 / 消耗占比”轮转：服务端续聊（history_id_list）绑定在账号上，
 	// 换号就会丢掉上游上下文，所以只要有可续聊会话就尽量保持同一账号。
@@ -482,74 +520,6 @@ func (r *Router) affinityOrRotate(ctx context.Context, conversationKey string) s
 		}
 	}
 	return bound
-}
-
-// ShouldCompressSwitch 判断本次全量重放是否属于「闸值换号」：对话原本粘在另一个账号上，
-// 而那个账号余额已低于最低积分闸值（或已耗尽），说明换号是积分原因触发的主动换号，
-// 新账号拿不到服务端上下文，重放应走网关侧压缩而不是单纯裁切。
-func (r *Router) ShouldCompressSwitch(ctx context.Context, conversationKey, currentAccountID string) bool {
-	if r == nil || r.store == nil || conversationKey == "" || currentAccountID == "" {
-		return false
-	}
-	r.mu.Lock()
-	minCredits := r.opts.MinCredits
-	ttl := r.opts.AffinityTTL
-	r.mu.Unlock()
-	prev := r.store.ConversationAccount(ctx, conversationKey, ttl)
-	if prev == "" || prev == currentAccountID {
-		return false
-	}
-	balance := r.store.AccountCreditBalance(ctx, prev)
-	if balance == nil {
-		return false
-	}
-	if *balance <= 0 {
-		return true
-	}
-	return minCredits > 0 && *balance < minCredits
-}
-
-// selectIndex 选出最空闲且未满容量的账号；全满时退回最空闲的账号。
-// cursor 用于在负载相同时轮转，避免总落在同一账号上。
-func selectIndex(records []AccountRecord, inflight map[string]int, defaultConcurrency, cursor int) int {
-	total := len(records)
-	if total == 0 {
-		return -1
-	}
-	if defaultConcurrency <= 0 {
-		defaultConcurrency = 3
-	}
-	if cursor < 0 {
-		cursor = 0
-	}
-	best, bestLoad, bestOffset := -1, math.MaxInt, math.MaxInt
-	for offset := 0; offset < total; offset++ {
-		idx := (cursor + offset) % total
-		rec := records[idx]
-		load := inflight[rec.ID]
-		cap := rec.ConcurrencyLimit
-		if cap <= 0 {
-			cap = defaultConcurrency
-		}
-		if load >= cap {
-			continue
-		}
-		if load < bestLoad || (load == bestLoad && offset < bestOffset) {
-			best, bestLoad, bestOffset = idx, load, offset
-		}
-	}
-	if best >= 0 {
-		return best
-	}
-	// 全部满并发：退回当前最空闲的账号，避免整站无号可用。
-	for offset := 0; offset < total; offset++ {
-		idx := (cursor + offset) % total
-		load := inflight[records[idx].ID]
-		if load < bestLoad {
-			best, bestLoad = idx, load
-		}
-	}
-	return best
 }
 
 func scopeKey(records []AccountRecord) string {
@@ -670,17 +640,17 @@ func (r *Router) MarkFailure(ctx context.Context, accountID string, err error) {
 				detail = "code=" + code + ": " + detail
 			}
 		}
-		_ = r.store.SetStatus(ctx, accountID, StatusDisabled, detail, r.now()+r.opts.CreditsCooldownSeconds)
+		_ = r.store.SetStatus(ctx, accountID, StatusDisabled, detail, r.opts.Now()+r.opts.CreditsCooldownSeconds)
 		return
 	}
 	switch {
 	case code == "4011" || strings.Contains(reason, "access_rejected"):
 		// 4011 / U002 风控拒绝或设备限流不是登录失效，进冷却而不是要求重新登录。
-		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, detail, r.now()+r.opts.CooldownSeconds)
+		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, detail, r.opts.Now()+r.opts.CooldownSeconds)
 	case status == http.StatusUnauthorized || status == http.StatusForbidden || LoginInvalidCodes[code]:
 		_ = r.store.SetStatus(ctx, accountID, StatusRelogin, detail, 0)
 	case status == http.StatusTooManyRequests || status >= http.StatusInternalServerError || status == 0:
-		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, detail, r.now()+r.opts.CooldownSeconds)
+		_ = r.store.SetStatus(ctx, accountID, StatusCooldown, detail, r.opts.Now()+r.opts.CooldownSeconds)
 	default:
 		// 请求侧错误（400/404 等）不算账号故障，只记最近错误。
 		_ = r.store.MarkError(ctx, accountID, detail)

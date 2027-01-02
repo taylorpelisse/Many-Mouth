@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -292,11 +293,12 @@ func (m *AccountMaintenance) todayState(ctx context.Context, now time.Time) Main
 }
 
 func atTime(day time.Time, text string) int64 {
-	parts := strings.Split(text, ":")
 	var h, m int
-	fmt.Sscanf(parts[0], "%d", &h)
-	if len(parts) > 1 {
-		fmt.Sscanf(parts[1], "%d", &m)
+	if head, tail, ok := strings.Cut(text, ":"); ok {
+		h, _ = strconv.Atoi(strings.TrimSpace(head))
+		m, _ = strconv.Atoi(strings.TrimSpace(tail))
+	} else {
+		h, _ = strconv.Atoi(strings.TrimSpace(text))
 	}
 	y, mo, d := day.Date()
 	return time.Date(y, mo, d, h, m, 0, 0, day.Location()).Unix()

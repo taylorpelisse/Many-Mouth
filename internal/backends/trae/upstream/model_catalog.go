@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -288,7 +289,7 @@ func fetchIDEModelsRaw(ctx context.Context, client *http.Client, ep Endpoints, t
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, errors.New("ide detail param HTTP " + itoa(resp.StatusCode) + ": " + truncateBytes(data, 300))
+		return nil, errors.New("ide detail param HTTP " + strconv.Itoa(resp.StatusCode) + ": " + truncateBytes(data, 300))
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(data, &payload); err != nil {
@@ -304,11 +305,6 @@ func fetchIDEModelsRaw(ctx context.Context, client *http.Client, ep Endpoints, t
 }
 
 const ideBatchPath = "/api/ide/v1/batch_get_detail_param"
-
-func fetchIDEAll(ctx context.Context, client *http.Client, ep Endpoints, token, userID string, device account.DeviceProfile, functions []string) map[string][]map[string]any {
-	result, _ := fetchIDEAllChecked(ctx, client, ep, token, userID, device, functions)
-	return result
-}
 
 func fetchIDEAllChecked(ctx context.Context, client *http.Client, ep Endpoints, token, userID string, device account.DeviceProfile, functions []string, batchFns ...string) (map[string][]map[string]any, error) {
 	result := map[string][]map[string]any{}
@@ -637,81 +633,6 @@ func (c *CatalogCache) Invalidate(ctx context.Context) {
 	if c.store != nil {
 		_ = c.store.ClearCatalog(ctx)
 	}
-}
-
-// OpenAIEfforts 是 OpenAI reasoning_effort 取值（低到高）。
-var OpenAIEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-
-// OpenAIModelEntry 把目录条目转成 /v1/models 条目。
-func OpenAIModelEntry(model map[string]any, modelID string, tools bool, created int64) map[string]any {
-	reasoning := parseJSONMap(model["reasoning"])
-	var efforts []string
-	for _, level := range stringSlice(reasoning["levels"]) {
-		effort := openaiEffort(level)
-		if effort != "" && !slices.Contains(efforts, effort) {
-			efforts = append(efforts, effort)
-		}
-	}
-	contextLen := 0
-	if n := intPtrPositive(model["max_context"]); n != nil {
-		contextLen = *n
-	} else if n := intPtrPositive(model["context_window"]); n != nil {
-		contextLen = *n
-	}
-	params := []string{}
-	if len(efforts) > 0 {
-		params = append(params, "reasoning_effort")
-	}
-	if tools {
-		params = append(params, "tools", "tool_choice", "parallel_tool_calls")
-	}
-	sort.Strings(params)
-	if created == 0 {
-		created = time.Now().Unix()
-	}
-	name := stringField(model, "display_name")
-	if name == "" {
-		name = modelID
-	}
-	modalities := []string{"text"}
-	if boolField(model, "multimodal") {
-		modalities = []string{"text", "image"}
-	}
-	maxOutput := intPtrPositive(model["max_output"])
-	entry := map[string]any{
-		"id": modelID, "object": "model", "created": created, "owned_by": "trae",
-		"name": name, "context_length": contextLen, "context_window": contextLen,
-		"architecture":         map[string]any{"input_modalities": modalities, "output_modalities": []string{"text"}},
-		"top_provider":         map[string]any{"context_length": contextLen, "max_completion_tokens": maxOutput},
-		"supported_parameters": params,
-	}
-	if maxOutput != nil {
-		entry["max_output_tokens"] = *maxOutput
-	}
-	if len(efforts) > 0 {
-		entry["reasoning"] = map[string]any{
-			"supported": true, "supported_efforts": efforts,
-			"default_effort": openaiEffort(stringField(reasoning, "default")),
-		}
-	}
-	return entry
-}
-
-func openaiEffort(level string) string {
-	text := strings.ToLower(strings.TrimSpace(level))
-	if text == "" {
-		return ""
-	}
-	if slices.Contains(OpenAIEfforts, text) {
-		return text
-	}
-	switch text {
-	case "light", "lite", "minimal":
-		return "low"
-	case "extra_high", "xhigh", "ultra":
-		return "xhigh"
-	}
-	return text
 }
 
 func boolField(m map[string]any, key string) bool {

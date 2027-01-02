@@ -123,55 +123,86 @@ func TestStreamSmootherBufferCapNeverExceeded(t *testing.T) {
 	}
 }
 
-func TestStreamSmootherNoStarvationAcrossBursts(t *testing.T) {
+func TestStreamSmootherKimiCadenceBridgesInterBurstPauses(t *testing.T) {
 	var sm streamSmoother
 	t0 := time.Unix(6000, 0)
-	gap := 600 * time.Millisecond
-	const totalBursts = 12
+	gap := 620 * time.Millisecond
+	const totalBursts = 16
 	var want strings.Builder
 	var got strings.Builder
 
-	burstAt := func(k int) string {
-		return strings.Repeat(string(rune('a'+k%26)), 3) + strings.Repeat("字", 297)
+	// 模拟真实 Kimi 节奏：首个词 firstEv 直通，随后每 ~620ms 在 3ms 内砸来 ~260 字。
+	want.WriteString("The")
+	got.WriteString("The")
+	type arrEv struct {
+		at  time.Time
+		txt string
 	}
-	maxPushRunes := 0
-	maxTickRunes := 0
-
-	for elapsed := time.Duration(0); elapsed <= gap*(totalBursts-1)+1600*time.Millisecond; elapsed += 10 * time.Millisecond {
-		now := t0.Add(elapsed)
-		if elapsed%gap == 0 {
-			if k := int(elapsed / gap); k < totalBursts {
-				b := burstAt(k)
-				want.WriteString(b)
-				pushTxt := joinTexts(sm.push(model.ChatEvent{Type: model.EventTextDelta, Text: b}, now))
-				maxPushRunes = max(maxPushRunes, utf8.RuneCountInString(pushTxt))
-				got.WriteString(pushTxt)
-			}
+	var arrivals []arrEv
+	for k := 0; k < totalBursts; k++ {
+		base := t0.Add(time.Duration(k) * gap)
+		burst := strings.Repeat("user wants a smooth stream of tokens ", 8)[:260]
+		want.WriteString(burst)
+		for j := 0; j < 5; j++ {
+			arrivals = append(arrivals, arrEv{base.Add(time.Duration(j) * time.Millisecond), burst[j*52 : (j+1)*52]})
 		}
-		if elapsed%(20*time.Millisecond) == 0 {
-			txt := joinTexts(sm.tick(now))
-			maxTickRunes = max(maxTickRunes, utf8.RuneCountInString(txt))
+	}
+	endAt := t0.Add(time.Duration(totalBursts)*gap + 3*time.Second)
+	lastEmitAt := t0
+	nextTick := t0
+	ui := 0
+	var steadyGaps []time.Duration
+	maxPushRunes := 0
+
+	emitNote := func(evs []model.ChatEvent, now time.Time) {
+		for _, ev := range evs {
+			txt := ev.Reasoning + ev.Text
+			if txt == "" {
+				continue
+			}
+			rel := now.Sub(t0)
+			if rel > 2*gap && rel < time.Duration(totalBursts-1)*gap {
+				steadyGaps = append(steadyGaps, now.Sub(lastEmitAt))
+			}
+			lastEmitAt = now
 			got.WriteString(txt)
 		}
-		// 稳态后（第 3 波起）在每波即将到来前 20ms 检查队列，必须还有底水未流干。
-		if elapsed%gap == gap-20*time.Millisecond {
-			if k := int(elapsed / gap); k >= 2 && k < totalBursts && sm.len() == 0 {
-				t.Fatalf("buffer starved 20ms before burst %d (elapsed=%v)", k, elapsed)
+	}
+
+	for now := t0; !now.After(endAt); now = now.Add(time.Millisecond) {
+		for ui < len(arrivals) && !arrivals[ui].at.After(now) {
+			a := arrivals[ui]
+			out := sm.push(model.ChatEvent{Type: model.EventReasoningDelta, Reasoning: a.txt}, a.at)
+			if ui < 5 {
+				maxPushRunes = max(maxPushRunes, utf8.RuneCountInString(joinReasoning(out)))
+			}
+			emitNote(out, a.at)
+			ui++
+		}
+		if !now.Before(nextTick) {
+			emitNote(sm.tick(now), now)
+			nextTick = nextTick.Add(streamSmoothTickInterval)
+			if now.Sub(nextTick) > streamSmoothMaxTickLag {
+				nextTick = now.Add(streamSmoothTickInterval)
 			}
 		}
 	}
 
 	if sm.len() != 0 {
-		t.Fatalf("queue should drain by pacing without needing EOF flush, still has %d pieces", sm.len())
+		t.Fatalf("queue should drain naturally before EOF, still %d pieces", sm.len())
 	}
 	if got.String() != want.String() {
-		t.Fatalf("reassembled text/order mismatch: got %d runes, want %d runes", utf8.RuneCountInString(got.String()), utf8.RuneCountInString(want.String()))
+		t.Fatalf("reassembled text mismatch: got %d runes want %d runes", utf8.RuneCountInString(got.String()), utf8.RuneCountInString(want.String()))
 	}
-	if maxPushRunes <= 0 || maxPushRunes > 40 {
-		t.Fatalf("push emitted too large a chunk (%d runes), first slice should stay small and immediate", maxPushRunes)
+	if maxPushRunes <= 0 || maxPushRunes > streamSmoothHeadRunes+52 {
+		t.Fatalf("unexpected push immediate runes: %d", maxPushRunes)
 	}
-	if maxTickRunes > streamSmoothMaxEmitRunesPerTick || maxTickRunes == 0 {
-		t.Fatalf("unexpected per-tick max runes: %d", maxTickRunes)
+	maxSteadyGap := time.Duration(0)
+	for _, g := range steadyGaps {
+		maxSteadyGap = max(maxSteadyGap, g)
+	}
+	if maxSteadyGap > 200*time.Millisecond {
+		t.Fatalf("steady output still stalls for %v across 620ms bursts (want <=200ms)", maxSteadyGap)
 	}
 }
 
@@ -208,7 +239,7 @@ func TestStreamSmootherIrregularGapsAndTimerJitter(t *testing.T) {
 	}
 }
 
-func TestStreamSmootherKimiMicroClusterSmoothing(t *testing.T) {
+func TestStreamSmootherMicroClusterNeverHoldsQueuedText(t *testing.T) {
 	var sm streamSmoother
 	t0 := time.Unix(12000, 0)
 	const clusters = 12
@@ -234,46 +265,56 @@ func TestStreamSmootherKimiMicroClusterSmoothing(t *testing.T) {
 			upstream = append(upstream, timedEv{at: base.Add(time.Duration(j) * intraStep), ev: model.ChatEvent{Type: model.EventTextDelta, Text: txt}})
 		}
 	}
-	endAt := t0.Add(time.Duration(clusters)*clusterGap + 1200*time.Millisecond)
+	endAt := t0.Add(time.Duration(clusters)*clusterGap + 3*time.Second)
 
 	var got strings.Builder
 	ui := 0
 	nextTick := t0
-	maxEmptyGap := time.Duration(0)
-	var lastEmitAt time.Time
-	starvedChecks := 0
-	noteEmit := func(txt string, at time.Time) {
-		if txt == "" {
-			return
-		}
-		got.WriteString(txt)
-		if !lastEmitAt.IsZero() && at.Sub(t0) > 2*clusterGap {
-			maxEmptyGap = max(maxEmptyGap, at.Sub(lastEmitAt))
-		}
-		lastEmitAt = at
+	lastEmitAt := t0
+	hadBacklogAtLastEmit := false
+	maxHoldStall := time.Duration(0)
+	clusterFirstDelay := make([]time.Duration, clusters)
+	for i := range clusterFirstDelay {
+		clusterFirstDelay[i] = -1
 	}
 
-	for now := t0; !now.After(endAt); now = now.Add(100 * time.Microsecond) {
+	noteEmit := func(evs []model.ChatEvent, at time.Time) {
+		for _, ev := range evs {
+			if ev.Text == "" {
+				continue
+			}
+			if hadBacklogAtLastEmit {
+				maxHoldStall = max(maxHoldStall, at.Sub(lastEmitAt))
+			}
+			got.WriteString(ev.Text)
+			lastEmitAt = at
+			hadBacklogAtLastEmit = sm.len() > 0
+			gotRunes := utf8.RuneCountInString(got.String())
+			clusterRunes := deltasPerCluster * utf8.RuneCountInString(deltaText)
+			c := (gotRunes - 1) / clusterRunes
+			if c >= 0 && c < clusters && clusterFirstDelay[c] < 0 {
+				clusterFirstDelay[c] = at.Sub(t0.Add(time.Duration(c) * clusterGap))
+			}
+		}
+	}
+
+	for now := t0; !now.After(endAt); now = now.Add(time.Millisecond) {
 		for ui < len(upstream) && !upstream[ui].at.After(now) {
 			at := upstream[ui].at
-			for _, ev := range sm.push(upstream[ui].ev, at) {
-				noteEmit(ev.Text, at)
+			j := ui % deltasPerCluster
+			out := sm.push(upstream[ui].ev, at)
+			if j == 0 && len(out) == 1 && out[0].Text == upstream[ui].ev.Text {
+				noteEmit(out, at)
+			} else {
+				noteEmit(out, at)
 			}
 			ui++
 		}
 		if !now.Before(nextTick) {
-			for _, ev := range sm.tick(now) {
-				noteEmit(ev.Text, now)
-			}
-			nextTick = now.Add(streamSmoothTickInterval)
-		}
-		if rel := now.Sub(t0); rel > 2*clusterGap {
-			mod := rel % clusterGap
-			if k := int(rel / clusterGap); mod >= clusterGap-30*time.Millisecond && mod < clusterGap-29*time.Millisecond && k+1 < clusters {
-				starvedChecks++
-				if sm.len() == 0 {
-					t.Fatalf("starved 30ms before next Kimi cluster at rel=%v", rel)
-				}
+			noteEmit(sm.tick(now), now)
+			nextTick = nextTick.Add(streamSmoothTickInterval)
+			if now.Sub(nextTick) > streamSmoothMaxTickLag {
+				nextTick = now.Add(streamSmoothTickInterval)
 			}
 		}
 	}
@@ -281,15 +322,17 @@ func TestStreamSmootherKimiMicroClusterSmoothing(t *testing.T) {
 	if sm.len() != 0 {
 		t.Fatalf("expected natural drain before EOF, still queued %d pieces", sm.len())
 	}
-	got.WriteString(joinTexts(sm.flush()))
-	if starvedChecks < 5 {
-		t.Fatalf("too few starvation check points: %d", starvedChecks)
-	}
 	if got.String() != want.String() {
-		t.Fatalf("Kimi micro-cluster text mismatch: got %d runes want %d runes", utf8.RuneCountInString(got.String()), utf8.RuneCountInString(want.String()))
+		t.Fatalf("micro-cluster text mismatch: got %d runes want %d runes", utf8.RuneCountInString(got.String()), utf8.RuneCountInString(want.String()))
 	}
-	if maxEmptyGap > 300*time.Millisecond {
-		t.Fatalf("inter-chunk silence too long (%v), bursts still stalling", maxEmptyGap)
+	// 只要队列里还有积压字，smoother 就绝不能把字压着不发（单字滞留/停播上限远低于 maxHold）。
+	if maxHoldStall > 120*time.Millisecond {
+		t.Fatalf("smoother stalled while holding backlog: max gap between emissions %v", maxHoldStall)
+	}
+	for c, d := range clusterFirstDelay {
+		if d < 0 || d > 15*time.Millisecond {
+			t.Fatalf("cluster %d opening chars delayed: %v", c, d)
+		}
 	}
 }
 
@@ -303,7 +346,8 @@ func TestStreamSmootherOpeningNoHalfSecondStall(t *testing.T) {
 	var ups []item
 	var want strings.Builder
 	clusterGap := 550 * time.Millisecond
-	for c := 0; c < 8; c++ {
+	const clusters = 8
+	for c := 0; c < clusters; c++ {
 		base := t0.Add(time.Duration(c) * clusterGap)
 		for j := 0; j < 10; j++ {
 			off := time.Duration(j)*3*time.Millisecond + time.Duration(j/3)*12*time.Millisecond
@@ -322,44 +366,53 @@ func TestStreamSmootherOpeningNoHalfSecondStall(t *testing.T) {
 		t.Fatalf("first piece must pass immediately without delay, got %q", joinTexts(firstOut))
 	}
 	got.WriteString(joinTexts(firstOut))
+
 	ui := 1
-	endAt := t0.Add(7*clusterGap + 1600*time.Millisecond)
+	endAt := t0.Add(clusters*clusterGap + 3*time.Second)
 	nextTick := t0.Add(streamSmoothTickInterval)
-	lastEmitAt := t0
-	maxEarlyGap := time.Duration(0)
-
-	noteOut := func(evs []model.ChatEvent, at time.Time) {
-		for _, ev := range evs {
-			if ev.Text == "" {
-				continue
-			}
-			if at.Sub(t0) <= clusterGap+100*time.Millisecond {
-				maxEarlyGap = max(maxEarlyGap, at.Sub(lastEmitAt))
-			}
-			lastEmitAt = at
-			got.WriteString(ev.Text)
-		}
-	}
-
+	// 跟踪「队列非空但未输出任何字」的连续时长：只要有积压就绝不能压着不发。
+	lastNonEmptyQueueWithEmit := t0
+	maxHoldDuration := time.Duration(0)
 	for now := t0; !now.After(endAt); now = now.Add(time.Millisecond) {
 		for ui < len(ups) && !ups[ui].at.After(now) {
-			noteOut(sm.push(model.ChatEvent{Type: model.EventTextDelta, Text: ups[ui].txt}, ups[ui].at), ups[ui].at)
+			at := ups[ui].at
+			out := sm.push(model.ChatEvent{Type: model.EventTextDelta, Text: ups[ui].txt}, at)
+			if joinTexts(out) != "" {
+				got.WriteString(joinTexts(out))
+				lastNonEmptyQueueWithEmit = now
+			}
+			if sm.len() == 0 {
+				lastNonEmptyQueueWithEmit = now
+			} else {
+				maxHoldDuration = max(maxHoldDuration, now.Sub(lastNonEmptyQueueWithEmit))
+			}
 			ui++
 		}
 		if !now.Before(nextTick) {
-			noteOut(sm.tick(now), now)
+			out := sm.tick(now)
+			if joinTexts(out) != "" {
+				got.WriteString(joinTexts(out))
+				lastNonEmptyQueueWithEmit = now
+			}
+			if sm.len() == 0 {
+				lastNonEmptyQueueWithEmit = now
+			} else {
+				maxHoldDuration = max(maxHoldDuration, now.Sub(lastNonEmptyQueueWithEmit))
+			}
 			nextTick = nextTick.Add(streamSmoothTickInterval)
 			if now.Sub(nextTick) > streamSmoothMaxTickLag {
 				nextTick = now.Add(streamSmoothTickInterval)
 			}
 		}
 	}
-	got.WriteString(joinTexts(sm.flush()))
-	if got.String() != want.String() {
-		t.Fatalf("opening test text mismatch: got %d runes want %d", len(got.String()), len(want.String()))
+	if sm.len() != 0 {
+		t.Fatalf("expected all clusters drained without flush, still %d pieces queued", sm.len())
 	}
-	if maxEarlyGap > 150*time.Millisecond {
-		t.Fatalf("opening stalled for %v after first 6 chars (want <=150ms)", maxEarlyGap)
+	if got.String() != want.String() {
+		t.Fatalf("opening test text mismatch: got %d runes want %d runes", utf8.RuneCountInString(got.String()), utf8.RuneCountInString(want.String()))
+	}
+	if maxHoldDuration > 150*time.Millisecond {
+		t.Fatalf("smoother held queued characters without emitting for %v (want <=150ms)", maxHoldDuration)
 	}
 }
 

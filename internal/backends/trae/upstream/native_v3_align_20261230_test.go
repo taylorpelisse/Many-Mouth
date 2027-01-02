@@ -173,17 +173,13 @@ func decryptStateRequestBody(t *testing.T, r *http.Request) map[string]any {
 
 func TestNativeHistoryStateRequests(t *testing.T) {
 	var mu sync.Mutex
-	var queryBody, syncBody map[string]any
-	var queryAhanet, syncAhanet string
+	var syncBody map[string]any
+	var syncAhanet string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		mu.Lock()
 		defer mu.Unlock()
 		switch r.URL.Path {
-		case NativeQueryHistoryPath:
-			queryBody = decryptStateRequestBody(t, r)
-			queryAhanet = r.Header.Get("x-ahanet-timeout")
-			_, _ = io.WriteString(w, `{"missing":["h-miss"],"code":null,"message":null}`)
 		case NativeSyncHistoryPath:
 			syncBody = decryptStateRequestBody(t, r)
 			syncAhanet = r.Header.Get("x-ahanet-timeout")
@@ -197,23 +193,16 @@ func TestNativeHistoryStateRequests(t *testing.T) {
 	ep := Endpoints{ModelGateway: srv.URL}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	missing, err := NativeQueryHistoryState(ctx, srv.Client(), cfg, ep, "tok", "u1", account.DeviceProfile{DeviceID: "d1"}, []string{"h1", "h-miss"})
-	if err != nil || strings.Join(missing, ",") != "h-miss" {
-		t.Fatalf("NativeQueryHistoryState = %v, %v", missing, err)
-	}
 	if err := NativeSyncHistoryState(ctx, srv.Client(), cfg, ep, "tok", "u1", account.DeviceProfile{DeviceID: "d1"}, []string{"h1"}); err != nil {
 		t.Fatalf("NativeSyncHistoryState: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if queryBody == nil || strings.Join(stringSlice(queryBody["history_id_list"]), ",") != "h1,h-miss" {
-		t.Fatalf("query body = %#v", queryBody)
-	}
 	if syncBody == nil || strings.Join(stringSlice(syncBody["received"]), ",") != "h1" || syncBody["deleted"] == nil || syncBody["missing"] == nil {
 		t.Fatalf("sync body = %#v", syncBody)
 	}
-	if queryAhanet != "" || syncAhanet != "" {
-		t.Fatalf("history state must not send x-ahanet-timeout: query=%q sync=%q", queryAhanet, syncAhanet)
+	if syncAhanet != "" {
+		t.Fatalf("history state must not send x-ahanet-timeout: sync=%q", syncAhanet)
 	}
 }
 

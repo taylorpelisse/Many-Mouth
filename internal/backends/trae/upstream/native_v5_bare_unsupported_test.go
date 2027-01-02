@@ -42,7 +42,7 @@ func TestV5AdaptBareUnsupportedToolRepliesOnBehalf(t *testing.T) {
 	turn := &NativeTurn{ConversationID: "conv-bare", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
 	backMap := map[string]string{NativeMcpToolPrefix + "Read": "Read"}
-	ch := V5Adapt(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, backMap, 0)
+	ch := V5AdaptFull(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, backMap, 0, V5AdaptOptions{})
 	var events []string
 	for ev := range ch {
 		if name, _ := ev["event"].(string); name != "" {

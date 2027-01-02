@@ -217,7 +217,7 @@ func TestV3CreateRecordsMeasuredHistoryRatio(t *testing.T) {
 	turn := &upstream.NativeTurn{ConversationID: "conv-v3", SessionID: "conv-v3", RequestSeq: 1, Protocol: "v3"}
 	req := &model.ChatRequest{ConversationID: key, RequestID: "req-v3", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, key, "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, false, nil, nil)
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, key, "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, false, false, nil, nil)
 	if !ok || stream == nil {
 		t.Fatalf("startNativeV3Stream ok=%v stream=%v", ok, stream)
 	}
@@ -243,7 +243,7 @@ func TestV3CommitRequestRejectionFallsBack(t *testing.T) {
 	req := &model.ChatRequest{ConversationID: "conv-commit", RequestID: "req-commit", Model: "ide-m"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
 	fallback := &fakeEventStream{events: []model.ChatEvent{{Type: model.EventTextDelta, Text: "fallback"}}}
-	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 0, false, func() (model.ChatStream, error) {
+	stream, ok := p.startNativeV3Stream(ctx, req, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-commit", "ide-m", turn, map[string]any{}, upstream.NativeCommitPath, true, nil, nil, 0, false, false, func() (model.ChatStream, error) {
 		return fallback, nil
 	}, nil)
 	if !ok || stream != fallback {
@@ -322,7 +322,7 @@ func TestStartNativeV3AlwaysRunsWithoutNativeToolsToggle(t *testing.T) {
 	turn := &upstream.NativeTurn{ConversationID: "conv-force", SessionID: "conv-force", RequestSeq: 1, Protocol: "v3"}
 	acct := &model.AccountRef{ID: "acct-1", UserID: "user-1"}
 	plainReq := &model.ChatRequest{ConversationID: "conv-force", RequestID: "req-plain", Model: "ide-m"}
-	stream, ok := p.startNativeV3Stream(ctx, plainReq, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-force", "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, false, nil, nil)
+	stream, ok := p.startNativeV3Stream(ctx, plainReq, acct, "tok", account.DeviceProfile{DeviceID: "dev"}, "conv-force", "ide-m", turn, body, upstream.NativeCreatePath, false, nil, nil, 0, false, false, nil, nil)
 	if !ok || stream == nil {
 		t.Fatalf("V3 must run even when cfg.NativeTools=false and ForceNative=false: ok=%v", ok)
 	}

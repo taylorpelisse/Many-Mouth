@@ -5,13 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"log"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/many-mouth/many-mouth/internal/backends/trae/account"
 	"github.com/many-mouth/many-mouth/internal/backends/trae/upstream"
@@ -147,10 +145,6 @@ func (p *Provider) historyImageRefs(ctx context.Context, key string) []upstream.
 	return refs
 }
 
-func computeNativeHistoryLimit(prompt string, resolved *upstream.ResolvedModel, cfgRatio float64, cfgChars int, conversationKey string) int {
-	return computeNativeHistoryLimitForSize(utf8.RuneCountInString(prompt), len(prompt), resolved, cfgRatio, cfgChars, conversationKey)
-}
-
 func computeNativeHistoryLimitForSize(chars, bytesLen int, resolved *upstream.ResolvedModel, cfgRatio float64, cfgChars int, conversationKey string) int {
 	if cfgRatio <= 0 && cfgChars <= 0 {
 		return 0
@@ -186,76 +180,19 @@ func computeNativeHistoryLimitForSize(chars, bytesLen int, resolved *upstream.Re
 	return budget
 }
 
-// NativeReplayMaxBytes 是全量重放 prompt 的字节预算。上游对请求体有 ~256KB 的硬墙
-// （超出返回 HTTP 403 code 4011 access_rejected [U002]）。按业主要求离墙留 10% 间隔，
-// 预算取墙的 ~90%（230KB）：这既覆盖了固定请求体开销（available_tool_list ~1.9KB、
-// extra_config ~0.3KB、JSON 转义、加密信封），也给上游侧统计口径的偏差留了缓冲。
-// 超过预算时走 truncateNativeBlocks 的头/尾中间裁剪（不做模型摘要，裁剪时没有上游可调）。
-const NativeReplayMaxBytes = 230 * 1024
-
-// nativeReplayMaxBytesFloor 是上游请求体硬墙的实测值，仅用于推导预算与日志说明。
-const nativeReplayMaxBytesFloor = 256 * 1024
-
-// nativeReplayMinLimit 是重放裁剪的最小字符额度：额度再小下去头尾两段都放不下有意义的内容，
-// 此时宁可超预算也不再缩（继续缩只会丢更多上下文，仍可能因固定开销超墙）。
-const nativeReplayMinLimit = 2048
-
-// nativeReplayByteLimit 把字节预算换算成字符额度。truncateNativeBlocks 按字符裁剪，而墙按字节计。
-// 传入 beforeBytes/chars 时按这段历史「实际」的字节/字符比换算（英文 ~1、中文 ~3），
-// 避免一律按 CJK 最坏情况把英文历史裁得过于保守；比值为 0 或异常时回落到 CJK 最坏情况 预算/3。
-func nativeReplayByteLimit(beforeBytes, chars int) int {
-	if beforeBytes > 0 && chars > 0 {
-		if ratio := float64(beforeBytes) / float64(chars); ratio >= 1 && ratio <= 3 {
-			limit := int(float64(NativeReplayMaxBytes) / ratio)
-			if limit > 0 {
-				return limit
-			}
-		}
-	}
-	return NativeReplayMaxBytes / 3
-}
-
-// joinReplayPrompt 用字节预算包住 JoinNativeBlocks：
-//   - 预算内（或额度已足够小）直接按原 limit 拼接，输出与无字节预算时完全一致；
-//   - 拼接结果超过 NativeReplayMaxBytes 字节时，把额度按 ×9/10 逐步收缩重试，
-//     直到字节数落入预算或额度低于 nativeReplayMinLimit。
+// 上游全量重放的字节墙卡的是「用户消息字段序列化后的 JSON 字节数」，不是整个 HTTP 请求体
+// （2027-01-02 用 ide-deepseek-v4.1-flash-1214 实测，超限返回 HTTP 403 code 4011 access_rejected [U002]）：
+//   - V3 卡 user_input（含 messages 分片与 query）：262,144 字节（256 KiB）过、262,145 拒。
+//     user_input JSON 预算取 230 KiB（约 88%）。
+//   - V5 卡 input.user_message：1,048,576 字节（1 MiB）过、1,048,577 拒。
+//     user_message JSON 预算取 900 KiB（约 88%）。
 //
-// 返回最终 prompt 与实际使用的额度（0 表示未截断）。conversationKey 只用于日志。
-func joinReplayPrompt(blocks []string, limit int, beforeBytes int, conversationKey string) (string, int) {
-	return joinReplayPromptSized(blocks, limit, beforeBytes, 0, conversationKey)
-}
-
-// joinReplayPromptSized 是 joinReplayPrompt 的带字符数版本：chars 用于按实际字节/字符比
-// 换算初始额度；chars=0 时退化为 CJK 最坏情况。
-func joinReplayPromptSized(blocks []string, limit int, beforeBytes, chars int, conversationKey string) (string, int) {
-	if limit <= 0 {
-		limit = 0
-	}
-	prompt := upstream.JoinNativeBlocks(blocks, limit)
-	if len(prompt) <= NativeReplayMaxBytes {
-		return prompt, limit
-	}
-	// 没有可用额度（limit=0 表示不裁剪）时，从字节预算按实际字节/字符比反推一个字符额度。
-	if limit <= 0 {
-		limit = nativeReplayByteLimit(beforeBytes, chars)
-	}
-	cutFrom := limit
-	for limit >= nativeReplayMinLimit {
-		prompt = upstream.JoinNativeBlocks(blocks, limit)
-		if len(prompt) <= NativeReplayMaxBytes {
-			break
-		}
-		limit = limit * 9 / 10
-	}
-	// 最后一次 JoinNativeBlocks 可能是用低于下限的额度拼的；额度跌破下限时用下限再拼一次，保证输出不为空。
-	if limit < nativeReplayMinLimit {
-		limit = nativeReplayMinLimit
-		prompt = upstream.JoinNativeBlocks(blocks, limit)
-	}
-	log.Printf("[trae] native replay prompt exceeds byte budget, cut middle: conv=%q before=%d bytes after=%d bytes limit=%d chars (started from %d, budget=%d bytes, wall~%d)",
-		conversationKey, beforeBytes, len(prompt), limit, cutFrom, NativeReplayMaxBytes, nativeReplayMaxBytesFloor)
-	return prompt, limit
-}
+// 预算按调用方传入的字段序列化字节数计量（含分片包装、rules 后缀与 JSON 转义），余量约 12%。
+// 超过预算仍走原有 truncateNativeBlocks 头/尾中间裁剪（本次只调预算值，不改裁切/压缩策略）。
+const (
+	NativeV3ReplayMaxBytes = 230 * 1024
+	NativeV5ReplayMaxBytes = 900 * 1024
+)
 
 // uploadNativeImages 上传进入 messages[].image_id 的用户图片：走 TOS（UploadImage）拿 store_uri，
 // 再过官方 check_content 安检（pass=true 才采用）。
@@ -335,13 +272,6 @@ func (p *Provider) prepareNativeImages(ctx context.Context, req *model.ChatReque
 	}
 	_ = resolved
 	return imageIDs, pairs, messages, nil
-}
-
-func estimateTokens(text string) int {
-	if text == "" {
-		return 0
-	}
-	return estimateTokensForSize(len(text), utf8.RuneCountInString(text))
 }
 
 func estimateTokensForSize(bytesLen, chars int) int {
@@ -427,37 +357,29 @@ func chainSigMessageHash(msg model.Message) string {
 	return string(raw)
 }
 
-// historyChainSig 计算续聊锚点签名：只哈希「最近一条 user 消息 + 锚点 assistant 消息」，
-// 忽略 system/developer（客户端每轮注入时间、情绪、记忆会重写）以及更早的历史
-// （客户端会折叠/压缩超长工具输出，若全链哈希会导致续聊签名频繁失配、被迫全量重放）。
-// 防串会话由 convKey + accountID + model + contSig + 最近 user 锚点共同保证。
+// historyChainSig 计算对话链前缀滚动哈希：对传入 messages 中非 system/developer 的消息依次写入
+// chainSigMessageHash(msg)，相邻消息之间写 NUL 分隔符，域分隔前缀为 "c4\x00"。
+// 特意忽略 system/developer：客户端几乎每轮都会在 system 里注入时间/记忆/环境状态，若哈希 system 会导致
+// 每轮失配走全量重放；而网关压缩后客户端全量回放原始历史时，忽略 system 也能匹配书签直接续聊。
+// 非 system 对话消息（user/assistant/tool）任何中间编辑/删除/插入都会改变签名，防止分叉。
 func historyChainSig(messages []model.Message) string {
-	var nonSys []model.Message
+	h := sha256.New()
+	_, _ = h.Write([]byte("c4\x00"))
+	count := 0
 	for _, msg := range messages {
 		role := strings.ToLower(strings.TrimSpace(string(msg.Role)))
 		if role == "system" || role == "developer" {
 			continue
 		}
-		nonSys = append(nonSys, msg)
+		if count > 0 {
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write([]byte(chainSigMessageHash(msg)))
+		count++
 	}
-	if len(nonSys) == 0 {
+	if count == 0 {
 		return ""
 	}
-	anchor := nonSys[len(nonSys)-1]
-	userIdx := -1
-	for i := len(nonSys) - 1; i >= 0; i-- {
-		if strings.ToLower(strings.TrimSpace(string(nonSys[i].Role))) == "user" {
-			userIdx = i
-			break
-		}
-	}
-	h := sha256.New()
-	h.Write([]byte("c2\x00"))
-	if userIdx >= 0 {
-		h.Write([]byte(chainSigMessageHash(nonSys[userIdx])))
-	}
-	h.Write([]byte{0})
-	h.Write([]byte(chainSigMessageHash(anchor)))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -552,13 +474,25 @@ func (p *Provider) nativeContinuationEnabled() bool {
 	return p != nil && p.cfg != nil && p.cfg.NativeContinuation
 }
 
-// shouldCompressSwitch 返回本次全量重放是否属于「闸值换号」（绑定账号余额低于闸值而主动换号）。
-func (p *Provider) shouldCompressSwitch(ctx context.Context, convKey, accountID string) bool {
-	return p != nil && p.router != nil && p.router.ShouldCompressSwitch(ctx, convKey, accountID)
+// canReuseNativeSession 判断本地会话书签能否参与本轮续聊：服务端续聊关闭时一律不读
+// （pending 工具续接与历史续聊都依赖服务端状态复用）；多模型续聊关闭时换模型的会话不可复用。
+func (p *Provider) canReuseNativeSession(item *upstream.NativeSession, modelKeyStr string) bool {
+	if item == nil || !p.nativeContinuationEnabled() {
+		return false
+	}
+	if sessionModelChanged(item, modelKeyStr) && !p.multiModelContinuationEnabled() {
+		return false
+	}
+	return true
 }
 
-func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, taskID, agentRunID, accountID string, requestSeq int, pending []map[string]any, protocol, contextID, userMessageID string, historyIDs []string, histories []map[string]any, autoResults []map[string]any, afterCompaction bool, family, modelKeyStr, contSig, chainSig string) bool {
+func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, taskID, agentRunID, accountID string, requestSeq int, pending []map[string]any, protocol, contextID, userMessageID string, historyIDs []string, histories []map[string]any, autoResults []map[string]any, afterCompaction bool, family, modelKeyStr, contSig, chainSig, deferredFollowup string) bool {
 	if p == nil || p.nativeSessions == nil {
+		return false
+	}
+	// 服务端续聊关闭时不落任何书签（含 pending 工具轮），避免后续请求仍复用服务端上下文。
+	if !p.nativeContinuationEnabled() {
+		_ = p.nativeSessions.Clear(ctx, convKey, convID)
 		return false
 	}
 	// 服务端续聊：只有带匹配签名（contSig + chainSig）的完成轮才可续聊；pending 会话仍可凭工具结果续接。
@@ -577,6 +511,7 @@ func (p *Provider) persistNativeSession(ctx context.Context, convKey, convID, ta
 		ContextID: contextID, UserMessageID: userMessageID, HistoryIDs: historyIDs,
 		Histories: histories, AutoResults: autoResults, AfterCompaction: afterCompaction,
 		Family: family, Model: modelKeyStr, ContSig: contSig, ChainSig: chainSig,
+		DeferredFollowup: deferredFollowup,
 	})
 	return true
 }
@@ -619,6 +554,9 @@ func (p *Provider) clearNativeSessions(ctx context.Context, convKey, accountID, 
 var reNonZeroExitCode = regexp.MustCompile(`(?im)("exit_code"\s*:\s*[1-9][0-9]*\b|^[ \t]*(?:process\s+)?exit(?:ed)?(?:\s+with)?\s+code\s*[:=]?\s*[1-9][0-9]*\b)`)
 
 func toolResultFailedMessage(msg model.Message) bool {
+	if msg.IsError {
+		return true
+	}
 	text := strings.TrimSpace(upstreamTextOfMessage(msg))
 	if strings.HasPrefix(text, "{") {
 		var payload map[string]any

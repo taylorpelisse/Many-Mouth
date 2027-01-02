@@ -37,6 +37,7 @@ type responsesStreamEncoder struct {
 	previousResponseID string
 	parallelToolCalls  bool
 	customTools        map[string]bool
+	store              *bool
 	maxOutputTokens    int
 	outputTokens       int
 	truncated          bool
@@ -78,6 +79,7 @@ func newResponsesStreamEncoder(opts Options) StreamEncoder {
 		previousResponseID: opts.PreviousResponseID,
 		parallelToolCalls:  parallel,
 		customTools:        custom,
+		store:              opts.Store,
 		maxOutputTokens:    opts.MaxTokens,
 		textIndex:          -1,
 		reasoningIndex:     -1,
@@ -151,6 +153,10 @@ func (e *responsesStreamEncoder) responseObject(status string, output []map[stri
 	if e.previousResponseID != "" {
 		previous = e.previousResponseID
 	}
+	store := true
+	if e.store != nil {
+		store = *e.store
+	}
 	return map[string]any{
 		"id":                   e.responseID,
 		"object":               "response",
@@ -162,7 +168,7 @@ func (e *responsesStreamEncoder) responseObject(status string, output []map[stri
 		"output":               outList,
 		"parallel_tool_calls":  e.parallelToolCalls,
 		"previous_response_id": previous,
-		"store":                true,
+		"store":                store,
 		"usage":                usage,
 	}
 }
@@ -222,13 +228,22 @@ func (e *responsesStreamEncoder) feedText(text string) ([]byte, error) {
 		return nil, nil
 	}
 	if e.maxOutputTokens > 0 {
-		if e.outputTokens >= e.maxOutputTokens {
+		remaining := e.maxOutputTokens - e.outputTokens
+		if remaining <= 0 {
 			e.truncated = true
 			return nil, nil
 		}
+		clippedText, clipped := TruncateToTokens(text, remaining)
+		if clipped {
+			e.truncated = true
+		}
+		if clippedText == "" {
+			return nil, nil
+		}
+		text = clippedText
 		e.outputTokens += EstimateTextTokens(text)
 		if e.outputTokens > e.maxOutputTokens {
-			e.truncated = true
+			e.outputTokens = e.maxOutputTokens
 		}
 	}
 	out, err := e.openText()
@@ -676,7 +691,11 @@ func (e *responsesStreamEncoder) Finish() ([]byte, error) {
 	}
 	final := e.responseObject(status, finalOutput, incomplete)
 	e.finalResponse = final
-	completed, err := e.event("response.completed", map[string]any{"response": final})
+	finalEvent := "response.completed"
+	if status == "incomplete" {
+		finalEvent = "response.incomplete"
+	}
+	completed, err := e.event(finalEvent, map[string]any{"response": final})
 	if err != nil {
 		return nil, err
 	}

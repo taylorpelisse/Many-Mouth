@@ -3,7 +3,6 @@ package trae
 
 import (
 	"context"
-	cryptorand "crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -195,8 +194,10 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 					return nil, false
 				}
 				credits := float64FromAny(res.Data["credits"])
-				if p.cachedInferPrecision() == cachedInferPrecisionHigh {
-					if exact, ok := res.Data["credits_exact"].(float64); ok && exact > 0 {
+				creditsHigh := 0.0
+				if exact, ok := res.Data["credits_exact"].(float64); ok && exact > 0 {
+					creditsHigh = exact
+					if p.cachedInferPrecision() == cachedInferPrecisionHigh {
 						credits = exact
 					}
 				}
@@ -204,10 +205,11 @@ func NewProvider(cfg *config.Config, db *store.DB) *Provider {
 					"input_tokens":  float64(intValue(res.Data["input_tokens"])),
 					"cached_tokens": float64(intValue(res.Data["cached_tokens"])),
 					"credits":       credits,
+					"credits_exact": creditsHigh,
 				}, true
 			},
-			func(requestID string, cachedTokens int, credits float64, estimated bool) {
-				p.attachBillingWithRetry(requestID, cachedTokens, credits, estimated)
+			func(requestID string, cachedTokens int, credits float64, estimated bool, cachedInferred int) {
+				p.attachBillingWithRetry(requestID, cachedTokens, credits, estimated, cachedInferred)
 			},
 			func(accountID string, promptTokens int, model string, completionTokens, cachedTokens int) (int, float64) {
 				return estimateCreditsFor(p.db, accountID, promptTokens, model, completionTokens, cachedTokens)
@@ -424,14 +426,16 @@ func (p *Provider) PickAccount(ctx context.Context, req *model.ChatRequest, poli
 			policy.Model = req.Model
 		}
 	}
-	rec, err := p.router.Pick(ctx, policy)
+	// 选号与在途占用原子完成，避免突发并发把同一账号打到超过并发上限。
+	rec, err := p.router.PickAndAcquire(ctx, policy)
 	if err != nil {
 		if errors.Is(err, account.ErrNoAccount) {
 			return nil, model.NewAPIError(http.StatusServiceUnavailable, "no_available_account", "no available trae account")
 		}
-		return nil, model.NewAPIError(http.StatusInternalServerError, "account_pick_failed", err.Error())
+		apiErr := model.NewAPIError(http.StatusInternalServerError, "account_pick_failed", err.Error())
+		apiErr.Cause = err
+		return nil, apiErr
 	}
-	p.router.Acquire(ctx, rec.ID)
 	return &model.AccountRef{
 		ID: rec.ID, Provider: providerID, UserID: rec.UserID, Label: rec.Label,
 		Status: rec.Status, ModelRequestsEnabled: rec.ModelRequestsEnabled,
@@ -448,7 +452,9 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	}
 	tokens, err := p.accounts.Secrets(ctx, acct.ID)
 	if err != nil {
-		return nil, model.NewAPIError(http.StatusInternalServerError, "account_secrets_failed", err.Error())
+		apiErr := model.NewAPIError(http.StatusInternalServerError, "account_secrets_failed", err.Error())
+		apiErr.Cause = err
+		return nil, apiErr
 	}
 	if tokens.TokenExpiresAt > 0 && tokens.TokenExpiresAt <= time.Now().Unix()+60 && tokens.RefreshToken != "" && p.refresher != nil {
 		if tokens.TokenExpiresAt <= time.Now().Unix() {
@@ -473,11 +479,15 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	}
 	device, err := p.ensureLocalDevice(ctx, acct.ID)
 	if err != nil {
-		return nil, model.NewAPIError(http.StatusInternalServerError, "account_device_failed", err.Error())
+		apiErr := model.NewAPIError(http.StatusInternalServerError, "account_device_failed", err.Error())
+		apiErr.Cause = err
+		return nil, apiErr
 	}
 	catalog, err := p.loadCatalog(ctx)
 	if err != nil {
-		return nil, model.NewAPIError(http.StatusInternalServerError, "catalog_load_failed", err.Error())
+		apiErr := model.NewAPIError(http.StatusInternalServerError, "catalog_load_failed", err.Error())
+		apiErr.Cause = err
+		return nil, apiErr
 	}
 	resolved := upstream.ResolveModel(catalog, req.Model, false, "")
 	if resolved == nil {
@@ -516,12 +526,15 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 		if ctx.Err() != nil {
 			return nil, model.NewAPIError(model.StatusClientClosedRequest, "request_cancelled", "native request cancelled")
 		}
-		return nil, model.NewAPIError(http.StatusBadGateway, "native_unavailable", "native v3 upstream channel unavailable")
+		return nil, nativeAccountFault(model.NewAPIError(http.StatusBadGateway, "native_unavailable", "native v3 upstream channel unavailable"), false)
 	}
 	if p.cfg != nil && p.cfg.NativeV5 && resolved.Channel != "agent" {
 		if stream, ok := openGated(func() (model.ChatStream, bool) {
 			return p.openNativeV5Chat(ctx, req, acct, tokens.Token, *device, resolved, openV3)
 		}); ok {
+			if inReplaySummaryInternal(ctx) {
+				return stream, nil
+			}
 			return p.bindAfterSuccess(stream, req.ConversationID, acct.ID), nil
 		}
 	}
@@ -529,20 +542,10 @@ func (p *Provider) OpenChat(ctx context.Context, req *model.ChatRequest, acct *m
 	if err != nil {
 		return nil, err
 	}
-	return p.bindAfterSuccess(stream, req.ConversationID, acct.ID), nil
-}
-
-func uuid4() string {
-	var b [16]byte
-	if _, err := cryptorand.Read(b[:]); err != nil {
-		now := time.Now().UnixNano()
-		for i := range b {
-			b[i] = byte(now >> uint(i%8*8))
-		}
+	if inReplaySummaryInternal(ctx) {
+		return stream, nil
 	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return p.bindAfterSuccess(stream, req.ConversationID, acct.ID), nil
 }
 
 // defaultNativeBillingIdleTTL 是原生会话 TTL 未配置时的安全空闲回收窗口。
@@ -779,7 +782,8 @@ func (p *Provider) ReportFailure(accountID string, err error) {
 	if p == nil || p.router == nil {
 		return
 	}
-	if apiErr, ok := err.(*model.APIError); ok && apiErr != nil && apiErr.AccountFault != nil && !*apiErr.AccountFault {
+	var apiErr *model.APIError
+	if errors.As(err, &apiErr) && apiErr != nil && apiErr.AccountFault != nil && !*apiErr.AccountFault {
 		// 非账号错误（模型/请求侧）不冷却账号；积分耗尽仍需归零余额并冷却。
 		if !apiCreditsExhausted(apiErr) {
 			return
@@ -1135,16 +1139,19 @@ func (p *Provider) activityOptions() upstream.ActivityOptions {
 	return opts
 }
 
-// attachBilling 把原生账单回灌到 usage_events，并同步 usage_daily 与 credit_balance.spent。
-// 对齐 api_keys.py attach_billing：重复回灌只补差额，估算值不计入命中率分母。
-// 行尚未落库或 DB 瞬时错误时返回错误，由 Provider 重试队列继续回灌。
-func attachBilling(db *store.DB, requestID string, cachedTokens int, credits float64, estimated bool) error {
+func attachBillingWithHook(db *store.DB, onExhausted func(ctx context.Context, accountID string), requestID string, cachedTokens int, credits float64, estimated bool, cachedInferred ...int) error {
 	if db == nil || requestID == "" {
 		return nil
 	}
+	inferredFlag := 0
+	if len(cachedInferred) > 0 {
+		inferredFlag = cachedInferred[0]
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return db.Tx(ctx, func(tx *sql.Tx) error {
+	exhausted := false
+	exhaustedAccountID := ""
+	err := db.Tx(ctx, func(tx *sql.Tx) error {
 		var day, accountID string
 		var prompt, oldCached, oldBillingOK int
 		var oldCredits float64
@@ -1175,10 +1182,11 @@ func attachBilling(db *store.DB, requestID string, cachedTokens int, credits flo
 		billingOK, billingType := 1, "bill"
 		if estimated {
 			billingOK, billingType = 0, "estimated"
+			inferredFlag = 0
 		}
 		if _, err := tx.ExecContext(ctx,
-			"UPDATE usage_events SET cached_tokens = ?, credits = ?, billing_ok = ?, billing_type = ? WHERE request_id = ?",
-			newCached, newCredits, billingOK, billingType, requestID); err != nil {
+			"UPDATE usage_events SET cached_tokens = ?, credits = ?, billing_ok = ?, billing_type = ?, cached_inferred = ? WHERE request_id = ?",
+			newCached, newCredits, billingOK, billingType, inferredFlag, requestID); err != nil {
 			return err
 		}
 		billedCached, billedPrompt, billedCount := 0, 0, 0
@@ -1206,9 +1214,17 @@ func attachBilling(db *store.DB, requestID string, cachedTokens int, credits flo
 			if err := credit.DebitTx(ctx, tx, credit.ProviderTrae, accountID, deltaCredits, requestID); err != nil {
 				return err
 			}
+			if avail, calibrated, err := credit.SnapshotAvailableTx(ctx, tx, credit.ProviderTrae, accountID); err == nil && calibrated && avail <= 0 {
+				exhausted = true
+				exhaustedAccountID = accountID
+			}
 		}
 		return nil
 	})
+	if err == nil && exhausted && onExhausted != nil {
+		onExhausted(ctx, exhaustedAccountID)
+	}
+	return err
 }
 
 const (
@@ -1217,30 +1233,39 @@ const (
 )
 
 type billingRetryEntry struct {
-	cachedTokens int
-	credits      float64
-	estimated    bool
-	gen          uint64
-	deadline     time.Time
+	cachedTokens   int
+	credits        float64
+	estimated      bool
+	cachedInferred int
+	gen            uint64
+	deadline       time.Time
 }
 
 // attachBillingWithRetry 先同步回灌；失败时按 requestID 去重进入后台重试，保留最后一次注入值。
-func (p *Provider) attachBillingWithRetry(requestID string, cachedTokens int, credits float64, estimated bool) {
+func (p *Provider) attachBillingWithRetry(requestID string, cachedTokens int, credits float64, estimated bool, cachedInferred ...int) {
+	inferredFlag := 0
+	if len(cachedInferred) > 0 {
+		inferredFlag = cachedInferred[0]
+	}
 	if p == nil || p.db == nil || requestID == "" {
 		return
 	}
 	p.billingAttachMu.Lock()
 	defer p.billingAttachMu.Unlock()
-	if err := attachBilling(p.db, requestID, cachedTokens, credits, estimated); err == nil {
+	if err := attachBillingWithHook(p.db, p.MarkSnapshotCreditExhausted, requestID, cachedTokens, credits, estimated, inferredFlag); err == nil {
 		p.billingRetryMu.Lock()
 		delete(p.billingRetryPending, requestID)
 		p.billingRetryMu.Unlock()
 		return
 	}
-	p.enqueueBillingRetry(requestID, cachedTokens, credits, estimated)
+	p.enqueueBillingRetry(requestID, cachedTokens, credits, estimated, inferredFlag)
 }
 
-func (p *Provider) enqueueBillingRetry(requestID string, cachedTokens int, credits float64, estimated bool) {
+func (p *Provider) enqueueBillingRetry(requestID string, cachedTokens int, credits float64, estimated bool, cachedInferred ...int) {
+	inferredFlag := 0
+	if len(cachedInferred) > 0 {
+		inferredFlag = cachedInferred[0]
+	}
 	interval := p.billingRetryInterval
 	if interval <= 0 {
 		interval = defaultBillingRetryInterval
@@ -1267,6 +1292,7 @@ func (p *Provider) enqueueBillingRetry(requestID string, cachedTokens int, credi
 	entry.cachedTokens = cachedTokens
 	entry.credits = credits
 	entry.estimated = estimated
+	entry.cachedInferred = inferredFlag
 	entry.gen = gen
 	entry.deadline = time.Now().Add(window)
 	p.billingRetryOnce.Do(func() {
@@ -1321,7 +1347,7 @@ func (p *Provider) retryPendingBilling() {
 		}
 		snapshot := *entry
 		p.billingRetryMu.Unlock()
-		if err := attachBilling(p.db, requestID, snapshot.cachedTokens, snapshot.credits, snapshot.estimated); err == nil {
+		if err := attachBillingWithHook(p.db, p.MarkSnapshotCreditExhausted, requestID, snapshot.cachedTokens, snapshot.credits, snapshot.estimated, snapshot.cachedInferred); err == nil {
 			p.billingRetryMu.Lock()
 			if current := p.billingRetryPending[requestID]; current != nil && current.gen == snapshot.gen {
 				delete(p.billingRetryPending, requestID)
@@ -1395,18 +1421,19 @@ func (p *Provider) cachedInferPrecision() string {
 }
 
 // inferCachedTokens 在上游不报缓存命中时，按模型目录价与真实积分反推缓存 token。
-func (p *Provider) inferCachedTokens(accountID, model string, prompts, completions []int, credits float64) ([]int, bool) {
+// clean=true 仅当使用 high 精度积分且聚合缓存占比落在 (0,1) 内未触发截断，可作缓存率先验样本。
+func (p *Provider) inferCachedTokens(accountID, model string, prompts, completions []int, credits float64) ([]int, bool, bool) {
 	_ = accountID
 	cfg := p.currentConfig()
 	if p.cachedInferPrecision() == cachedInferPrecisionOff {
-		return nil, false
+		return nil, false, false
 	}
 	if cfg.CachedInferMinCredits > 0 && credits < cfg.CachedInferMinCredits {
-		return nil, false
+		return nil, false, false
 	}
 	cost := modelCatalogCost(p.db, model)
 	if cost <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	a, b, c := estimateCoefficients(p.db)
 	return inferCachedFromCredits(cost, a, b, c, prompts, completions, credits)
@@ -1414,9 +1441,9 @@ func (p *Provider) inferCachedTokens(accountID, model string, prompts, completio
 
 // inferCachedFromCredits 把「全未命中价 - 真实积分」换算成缓存命中量：
 // 全未命中价 = cost×(a×prompt + c×completion)×1e-6，每命中 1 个 token 省下 cost×(a-b)×1e-6 积分。
-func inferCachedFromCredits(cost, a, b, c float64, prompts, completions []int, credits float64) ([]int, bool) {
+func inferCachedFromCredits(cost, a, b, c float64, prompts, completions []int, credits float64) (out []int, clean bool, ok bool) {
 	if cost <= 0 || a <= b {
-		return nil, false
+		return nil, false, false
 	}
 	full, spread := 0.0, 0.0
 	for i, prompt := range prompts {
@@ -1431,10 +1458,11 @@ func inferCachedFromCredits(cost, a, b, c float64, prompts, completions []int, c
 		spread += cost * (a - b) * float64(prompt) * 1e-6
 	}
 	if spread <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	ratio := (full - credits) / spread
-	out := make([]int, len(prompts))
+	clean = ratio > credit.CachedInferDefaultMinRatio && ratio < credit.CachedInferDefaultMaxRatio
+	out = make([]int, len(prompts))
 	for i, prompt := range prompts {
 		if prompt <= 0 {
 			continue
@@ -1448,85 +1476,44 @@ func inferCachedFromCredits(cost, a, b, c float64, prompts, completions []int, c
 		}
 		out[i] = cached
 	}
-	return out, true
+	return out, clean, true
 }
 
+// estimateCreditsFor 无上游订单时估算：积分走账号同模型经验实付单价（不依赖缓存率公式，避免循环自反馈），
+// 缓存 token 优先用上游显式上报值，否则参考干净缓存率先验；先验只用于展示缓存数，不参与积分单价计算。
 func estimateCreditsFor(db *store.DB, accountID string, promptTokens int, model string, completionTokens, cachedTokens int) (int, float64) {
 	if db == nil || db.Read() == nil || promptTokens <= 0 {
 		return 0, 0
 	}
-	prompt := promptTokens
-	ratio := accountCacheRatio(db, accountID)
-	cached := 0
-	if cachedTokens > 0 {
-		cached = cachedTokens
-		if cached > prompt {
-			cached = prompt
-		}
-	} else {
-		cached = int(math.Round(float64(prompt) * ratio))
-		if cached > prompt {
-			cached = prompt
-		}
+	cached := cachedTokens
+	if cached <= 0 {
+		cached = int(math.Round(float64(promptTokens) * credit.EmpiricalCacheRatio(context.Background(), db.Read(), accountID)))
 	}
+	if cached < 0 {
+		cached = 0
+	}
+	if cached > promptTokens {
+		cached = promptTokens
+	}
+	if unitPrice := credit.EmpiricalModelUnitPrice(context.Background(), db.Read(), accountID, model); unitPrice > 0 {
+		return cached, roundCredits(float64(promptTokens) * unitPrice)
+	}
+	// 无历史实付账单时退回目录公式（cachedTokens 仅由上游显式上报时非零）。
 	if cost := modelCatalogCost(db, model); cost > 0 {
 		a, b, c := estimateCoefficients(db)
-		uncached := prompt - cached
-		if uncached < 0 {
-			uncached = 0
-		}
-		completion := completionTokens
-		if completion < 0 {
-			completion = 0
-		}
+		uncached := promptTokens - cached
+		completion := max(0, completionTokens)
 		credits := cost * (a*float64(uncached) + b*float64(cached) + c*float64(completion)) * 1e-6
 		if credits > 0 {
 			return cached, roundCredits(credits)
 		}
 	}
-	creditRate, cacheRate := billingRates(db, "account_id = ?", accountID)
-	if creditRate <= 0 {
-		creditRate, cacheRate = billingRates(db, "1 = 1")
-	}
-	if creditRate <= 0 {
-		return 0, 0
-	}
-	cached = int(math.Round(float64(prompt) * cacheRate))
-	if cached > prompt {
-		cached = prompt
-	}
-	return cached, roundCredits(float64(prompt) * creditRate)
+	return cached, 0
 }
 
 // modelCostCandidates 归一化模型名并生成候选 config_name，兼容 ide-/solo- 前缀与档位后缀。
 func modelCostCandidates(model string) []string {
-	key := strings.ToLower(strings.TrimSpace(model))
-	if key == "" {
-		return nil
-	}
-	candidates := []string{key}
-	seen := map[string]bool{key: true}
-	add := func(v string) {
-		v = strings.TrimSpace(v)
-		if v == "" || seen[v] {
-			return
-		}
-		seen[v] = true
-		candidates = append(candidates, v)
-	}
-	for _, prefix := range []string{"ide-", "solo-", "remote-", "work-"} {
-		if strings.HasPrefix(key, prefix) {
-			add(strings.TrimPrefix(key, prefix))
-		}
-	}
-	for _, suffix := range []string{"__max", ":1m", "-1m"} {
-		for _, base := range append([]string(nil), candidates...) {
-			if strings.HasSuffix(base, suffix) {
-				add(strings.TrimSuffix(base, suffix))
-			}
-		}
-	}
-	return candidates
+	return credit.ModelKeyCandidates(model)
 }
 
 func modelCatalogCost(db *store.DB, model string) float64 {
@@ -1617,54 +1604,3 @@ func nativeBillingWeight(db *store.DB, promptTokens, cachedTokens, completionTok
 	a, b, c := estimateCoefficients(db)
 	return a*float64(prompt-cached) + b*float64(cached) + c*float64(completion)
 }
-
-func accountCacheRatio(db *store.DB, accountID string) float64 {
-	if db == nil || db.Read() == nil || accountID == "" {
-		return 0
-	}
-	var cached, prompt float64
-	err := db.Read().QueryRowContext(context.Background(),
-		"SELECT COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(prompt_tokens), 0) FROM ("+
-			"SELECT cached_tokens, prompt_tokens FROM usage_events "+
-			"WHERE account_id = ? AND billing_ok = 1 AND billing_type = 'bill' "+
-			"AND prompt_tokens > 0 ORDER BY id DESC LIMIT 200)", accountID).Scan(&cached, &prompt)
-	if err != nil || prompt <= 0 {
-		return 0
-	}
-	r := cached / prompt
-	if r < 0 {
-		r = 0
-	}
-	if r > 1 {
-		r = 1
-	}
-	return r
-}
-
-func billingRates(db *store.DB, where string, args ...any) (float64, float64) {
-	if db == nil || db.Read() == nil {
-		return 0, 0
-	}
-	var credits, cached, prompt float64
-	err := db.Read().QueryRowContext(context.Background(),
-		"SELECT COALESCE(SUM(credits), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(prompt_tokens), 0) FROM ("+
-			"SELECT credits, cached_tokens, prompt_tokens FROM usage_events WHERE "+where+" "+
-			"AND billing_ok = 1 AND billing_type = 'bill' AND prompt_tokens > 0 ORDER BY id DESC LIMIT 200)", args...).Scan(&credits, &cached, &prompt)
-	if err != nil || prompt <= 0 {
-		return 0, 0
-	}
-	creditRate := credits / prompt
-	if creditRate < 0 {
-		creditRate = 0
-	}
-	cacheRate := cached / prompt
-	if cacheRate < 0 {
-		cacheRate = 0
-	}
-	if cacheRate > 1 {
-		cacheRate = 1
-	}
-	return creditRate, cacheRate
-}
-
-var _ = time.Now

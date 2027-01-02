@@ -28,6 +28,9 @@ func (p *Provider) openNativeV3Chat(ctx context.Context, req *model.ChatRequest,
 	if _, already := stream.(*nativeRewriteStream); already {
 		return stream, true
 	}
+	if _, isProgress := stream.(*summaryProgressStream); isProgress {
+		return stream, true
+	}
 	return &nativeRewriteStream{
 		inner: stream, max: maxNativeRewriteAttempts,
 		beforeReopen: func() {
@@ -85,13 +88,14 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 	}
 	subagent := upstream.SubagentTargetFor(req.Tools, backMap)
 	var sessions []*upstream.NativeSession
-	if !rebuild {
+	// 内部一次性总结请求：完全不查本地会话书签，不走续聊/commit，直接独立全量请求上游。
+	// 服务端续聊关闭时也不读本地书签：pending 工具续接与历史续聊同属跨请求状态复用，一律不启用。
+	if !rebuild && p.nativeContinuationEnabled() && !inReplaySummaryInternal(ctx) {
 		if list, err := p.nativeSessions.ListMeta(ctx, convKey); err == nil {
 			for _, item := range list {
-				if item == nil || item.Protocol == "v5" {
+				if item == nil || item.Protocol == "v5" || !p.canReuseNativeSession(item, modelKeyStr) {
 					continue
 				}
-				// 不再按模型过滤：上游 history_id_list 可跨模型续聊，切换模型也要能接上同一服务端会话。
 				ttl := int64(0)
 				if p.cfg != nil {
 					ttl = int64(p.cfg.NativeHistoryTTL)
@@ -123,7 +127,34 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 			_ = p.nativeSessions.Clear(ctx, convKey, session.ConversationID)
 			session, matched, contents = nil, nil, nil
 		} else if upstream.HasFollowupInstruction(session, req.Messages, backMap) {
-			_ = p.nativeSessions.Clear(ctx, convKey, session.ConversationID)
+			// 插话不再 Clear 好书签：优先尝试同会话两步（内部回灌工具结果 + 同会话发插话）；
+			// 条件不满足时保留旧书签，落入下方全新 convID 的全量重放（新行不覆盖旧行，旧书签自然失效）。
+			if p.nativeContinuationEnabled() && !hasUnansweredClientPending(session.Pending, matched, backMap) {
+				if followupPrompt, ok := followupPromptAfterPending(session, req.Messages); ok {
+					if lease := p.acquireUpstreamSession(acct.ID, session.ConversationID); lease != nil {
+						step1Body, step1Turn := p.buildV3CommitBody(ctx, session, matched, contents, req.Messages, acct, device, token, backMap, subagent, resolved)
+						retries := 0
+						if p.cfg != nil && p.cfg.NativeRetries > 0 {
+							retries = p.cfg.NativeRetries
+						}
+						fallbackReplay := func() (model.ChatStream, error) {
+							st, ok := p.openNativeV3ChatWith(ctx, req, acct, token, device, resolved, fullFallback, true, retryNote)
+							if !ok || st == nil {
+								return nil, nativeAccountFault(model.NewAPIError(http.StatusBadGateway, "native_fallback_failed", "native v3 followup replay failed"), false)
+							}
+							return st, nil
+						}
+						twoStep := newV3TwoStepStream(v3TwoStepParams{
+							ctx: ctx, p: p, req: req, acct: acct, token: token, device: device, resolved: resolved,
+							convKey: convKey, modelKeyStr: modelKeyStr, backMap: backMap, subagent: subagent,
+							entries: entries, promptRulesStr: promptRules(choice, req.ParallelToolCalls, entries), retries: retries,
+							session: session, followupPrompt: followupPrompt, step1Turn: step1Turn, step1Body: step1Body,
+							lease: lease, fallbackReplay: fallbackReplay,
+						})
+						return twoStep, true
+					}
+				}
+			}
 			session, matched, contents = nil, nil, nil
 		}
 	}
@@ -139,47 +170,8 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 		return func() {}
 	}()
 	if session != nil && len(matched) > 0 && session.AccountID == acct.ID && commitLease != nil {
-		failed := map[string]bool{}
-		failedMessages := map[string]string{}
-		toolImages := map[string][]map[string]any{}
-		resultMsgs := upstream.PendingToolResultMessages(session, req.Messages)
-		for _, item := range matched {
-			callID := strValue(item["id"])
-			text := contents[callID]
-			if len(text) > 15000 {
-				p.toolResults.Put(callID, text)
-			}
-			if msg, ok := resultMsgs[callID]; ok {
-				if toolResultFailedMessage(msg) {
-					failed[callID] = true
-					failedMessages[callID] = strings.TrimSpace(upstreamTextOfMessage(msg))
-				}
-				urls := upstream.CollectImageURLs([]model.Message{msg})
-				for _, url := range urls {
-					if id := uploadWithCtx(ctx, p, acct.ID, token, acct.UserID, device, url); id != "" {
-						toolImages[callID] = append(toolImages[callID], nativeToolCommitImage(id, url))
-					}
-				}
-			}
-		}
-		commitPending := mergeUndeclaredCommitPendingFor(session, matched, contents, failed, backMap, subagent)
-		seq := session.RequestSeq + 1
-		// UserMessageID 存的是本轮 create 的 session_id（计费与 usage 按它聚合 create+commit）。
-		usageSession := session.UserMessageID
-		if usageSession == "" {
-			usageSession = session.ConversationID
-		}
-		turn := &upstream.NativeTurn{
-			ConversationID: session.ConversationID, SessionID: usageSession,
-			TaskID: session.TaskID, AgentRunID: session.AgentRunID, RequestSeq: seq, Protocol: "v3",
-			HistoryIDs: append([]string(nil), session.HistoryIDs...),
-		}
-		body := upstream.NativeBuildCommitBody(upstream.CommitOptions{
-			ConversationID: session.ConversationID, TaskID: session.TaskID, WindowType: nativeWindowType(resolved),
-			Pending: commitPending, Contents: contents, Failed: failed, FailedMessages: failedMessages,
-			UserID: acct.UserID, DeviceID: device.DeviceID, Images: toolImages,
-		})
-		stream, ok := p.startNativeV3Stream(ctx, req, acct, token, device, convKey, modelKeyStr, turn, body, upstream.NativeCommitPath, true, backMap, subagent, 0, true, fullFallback, commitLease)
+		body, turn := p.buildV3CommitBody(ctx, session, matched, contents, req.Messages, acct, device, token, backMap, subagent, resolved)
+		stream, ok := p.startNativeV3Stream(ctx, req, acct, token, device, convKey, modelKeyStr, turn, body, upstream.NativeCommitPath, true, backMap, subagent, 0, true, false, fullFallback, commitLease)
 		if !ok {
 			commitLease()
 		}
@@ -197,7 +189,15 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 	var resume *upstream.NativeSession
 	var resumeLease func()
 	if !rebuild {
-		resume, resumeLease = p.pickV3ResumeSession(sessions, req.Messages, acct.ID)
+		// 多模型续聊开关关闭时跳过换模型候选（纯工具回灌 commit 分支不受模型限制）；开关开启时跨模型沿用同一上游会话。
+		var resumeCandidates []*upstream.NativeSession
+		for _, candidate := range sessions {
+			if sessionModelChanged(candidate, modelKeyStr) && !p.multiModelContinuationEnabled() {
+				continue
+			}
+			resumeCandidates = append(resumeCandidates, candidate)
+		}
+		resume, resumeLease = p.pickV3ResumeSession(resumeCandidates, req.Messages, acct.ID)
 	}
 	if resume != nil && resumeLease != nil {
 		tail, tailOK := continuationTail(req.Messages, resume.ContSig, resume.ChainSig)
@@ -205,24 +205,26 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 			resumeLease()
 		}
 		if tailOK {
-			// 续聊前先 query_history_state 核对服务端历史：missing 非空说明服务端找不到上下文，
-			// 清掉本地会话并返回可换号错误，让网关换号后裁切重放（同账号重放拿不回已丢的上下文）。
-			if missing, merr := p.queryV3HistoryState(ctx, acct, token, device, resume.HistoryIDs); merr == nil && len(missing) > 0 {
-				resumeLease()
-				p.clearNativeSessions(ctx, convKey, acct.ID, "v3", resume.ConversationID)
-				log.Printf("[trae] native v3 query_history_state missing=%d conv=%s, switch account with truncated replay", len(missing), resume.ConversationID)
-				return &firstErrorStream{err: nativeAccountFault(model.NewAPIError(http.StatusBadGateway, "history_missing", "native v3 history missing on account"), false)}, true
-			} else if imageIDs, _, prepared, perr := p.prepareNativeImages(ctx, req, resolved, acct.ID, token, acct.UserID, device, imageKey, tail); perr == nil {
+			// 不做续聊前 query_history_state 预查，直接把 resume 发给上游；若上游返回 history_missing，
+			// 由 startNativeV3Stream 清本地坏书签并返回 AccountFault=false、502 的错误交网关换号。
+			if imageIDs, _, prepared, perr := p.prepareNativeImages(ctx, req, resolved, acct.ID, token, acct.UserID, device, imageKey, tail); perr == nil {
 				attachedIndex, _ := upstream.LastUserImage(prepared)
 				blocks := upstream.RenderMessageBlocks(prepared, historyRefs, attachedIndex)
 				if sys := systemMessagesForResume(req.Messages); len(sys) > 0 {
 					blocks = append(upstream.RenderMessageBlocks(sys, nil, -1), blocks...)
 				}
-				prompt := upstream.JoinNativeBlocks(blocks, 0)
-				if rules := promptRules(choice, req.ParallelToolCalls, entries); rules != "" {
-					prompt += rules
-				}
+				basePrompt := upstream.JoinNativeBlocks(blocks, 0)
+				rules := promptRules(choice, req.ParallelToolCalls, entries)
 				sessionID := randomHex(12)
+				buildResumePrompt := func(text string) string { return text + rules }
+				measureUserInput := func(finalPrompt string) int {
+					b := upstream.NativeCreateBody(resolved, p.cfg, device, resume.ConversationID, finalPrompt, entries, req.ReasoningEffort, imageIDs, sessionID)
+					raw, _ := json.Marshal(b["user_input"])
+					return len(raw)
+				}
+				// 续聊只发增量也要查字节预算：单轮尾段过大或强转义膨胀超 230 KiB 时裁增量，保住末尾最新输入。
+				fittedBase, _ := fitResumePromptToBudget(basePrompt, NativeV3ReplayMaxBytes, buildResumePrompt, measureUserInput)
+				prompt := buildResumePrompt(fittedBase)
 				turn := &upstream.NativeTurn{
 					ConversationID: resume.ConversationID, SessionID: sessionID,
 					AgentRunID: resume.AgentRunID, RequestSeq: 1, Protocol: "v3",
@@ -234,7 +236,7 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 				body["user_id"] = acct.UserID
 				body["device_id"] = device.DeviceID
 				body["extra"] = map[string]any{"auth_token": token, "user_scope": "marscode"}
-				stream, ok := p.startNativeV3Stream(ctx, req, acct, token, device, convKey, modelKeyStr, turn, body, upstream.NativeCreatePath, false, backMap, subagent, retries, true, fullFallback, resumeLease)
+				stream, ok := p.startNativeV3Stream(ctx, req, acct, token, device, convKey, modelKeyStr, turn, body, upstream.NativeCreatePath, false, backMap, subagent, retries, true, false, fullFallback, resumeLease)
 				if !ok {
 					resumeLease()
 				}
@@ -247,45 +249,108 @@ func (p *Provider) openNativeV3ChatWith(ctx context.Context, req *model.ChatRequ
 	if err != nil {
 		return nil, false
 	}
-	// 闸值换号（绑定账号余额低于闸值而主动换号）时，新账号没有服务端上下文，
-	// 全量重放前先做网关侧压缩：保留 system 与最近轮次，旧历史压成短片段，避免直接被字节墙裁掉中间。
-	localCompressed := false
-	if p.shouldCompressSwitch(ctx, convKey, acct.ID) {
-		if compressed, changed := compressReplayMessages(replayMessages); changed {
-			replayMessages = compressed
-			localCompressed = true
-			log.Printf("[trae] native v3 switch compress: conv=%s messages=%d", convKey, len(replayMessages))
-		}
-	}
 	attachedIndex, _ := upstream.LastUserImage(replayMessages)
 	blocks := upstream.RenderMessageBlocks(replayMessages, historyRefs, attachedIndex)
 	promptChars, promptBytes := upstream.NativeBlocksMetrics(blocks)
+	// 服务端续聊关闭时整段重放是纯透传：不按预算裁剪、不折叠、不总结，超限交给上游报错。
+	rawReplay := !p.nativeContinuationEnabled()
 	ratio, chars := 0.0, 0
 	if p.cfg != nil {
 		ratio = p.cfg.NativeHistoryRatio
 		chars = p.cfg.NativeHistoryChars
 	}
-	limit := computeNativeHistoryLimitForSize(promptChars, promptBytes, resolved, ratio, chars, convKey)
-	// 字节预算：上游请求体 ~256KB 硬墙（403/4011），预算取墙的 ~90%。token 额度未配置（limit=0）时也要裁；
-	// 已配置时取两者较小值，保留原有 token 额度行为。字符额度按这段历史的实际字节/字符比换算。
-	if byteLimit := nativeReplayByteLimit(promptBytes, promptChars); promptBytes > NativeReplayMaxBytes && (limit <= 0 || byteLimit < limit) {
-		limit = byteLimit
+	limit := 0
+	if !rawReplay {
+		limit = computeNativeHistoryLimitForSize(promptChars, promptBytes, resolved, ratio, chars, convKey)
 	}
-	contextPartial := limit > 0 && limit < promptChars
-	prompt, _ := joinReplayPromptSized(blocks, limit, promptBytes, promptChars, convKey)
-	if rules := promptRules(choice, req.ParallelToolCalls, entries); rules != "" {
-		prompt += rules
-	}
+	replaySuffix := promptRules(choice, req.ParallelToolCalls, entries)
 	if rebuild && retryNote != "" {
-		prompt += retryNote
+		replaySuffix += retryNote
 	}
+	// 统一全量重放流水线：先量字段 JSON 字节预算（NativeV3ReplayMaxBytes）与字符额度 Limit，
+	// 未超原样全发；超了工作轮原子组整块裁；非工作轮先模型分段滚动总结旧历史，失败或仍超再回退本地折叠+整块裁。
 	convID := randomHex(12)
-	turn := &upstream.NativeTurn{ConversationID: convID, SessionID: convID, RequestSeq: 1, Protocol: "v3", LocalCompressed: localCompressed}
-	body := upstream.NativeCreateBody(resolved, p.cfg, device, convID, prompt, entries, req.ReasoningEffort, imageIDs, convID)
-	body["user_id"] = acct.UserID
-	body["device_id"] = device.DeviceID
-	body["extra"] = map[string]any{"auth_token": token, "user_scope": "marscode"}
-	return p.startNativeV3Stream(ctx, req, acct, token, device, convKey, modelKeyStr, turn, body, upstream.NativeCreatePath, false, backMap, subagent, retries, contextPartial, fullFallback, nil)
+	buildPrompt := func(joined string) string { return joined + replaySuffix }
+	measureUserInput := func(text string) int {
+		b := upstream.NativeCreateBody(resolved, p.cfg, device, convID, text, entries, req.ReasoningEffort, imageIDs, convID)
+		raw, _ := json.Marshal(b["user_input"])
+		return len(raw)
+	}
+	rawJoined := upstream.JoinNativeBlocks(blocks, 0)
+	mayCompress := !rawReplay && req.Stream && !isToolLoopTail(replayMessages) && (measureUserInput(buildPrompt(rawJoined)) > NativeV3ReplayMaxBytes || (limit > 0 && utf8.RuneCountInString(rawJoined) > limit))
+	startReplay := func(runCtx context.Context) (model.ChatStream, error) {
+		res := prepareUnifiedReplay(UnifiedReplayInput{
+			Messages:     replayMessages,
+			ImageRefs:    historyRefs,
+			Limit:        limit,
+			BudgetBytes:  NativeV3ReplayMaxBytes,
+			SummarizeOld: p.makeReplaySummarizer(runCtx, req, resolved, acct),
+			BuildPrompt:  buildPrompt,
+			Measure:      measureUserInput,
+			Raw:          rawReplay,
+		})
+		prompt := res.Prompt
+		turn := &upstream.NativeTurn{ConversationID: convID, SessionID: convID, RequestSeq: 1, Protocol: "v3", LocalCompressed: res.Compacted}
+		body := upstream.NativeCreateBody(resolved, p.cfg, device, convID, prompt, entries, req.ReasoningEffort, imageIDs, convID)
+		body["user_id"] = acct.UserID
+		body["device_id"] = device.DeviceID
+		body["extra"] = map[string]any{"auth_token": token, "user_scope": "marscode"}
+		stream, ok := p.startNativeV3Stream(runCtx, req, acct, token, device, convKey, modelKeyStr, turn, body, upstream.NativeCreatePath, false, backMap, subagent, retries, res.Partial, res.Partial, fullFallback, nil)
+		if !ok || stream == nil {
+			return nil, nativeAccountFault(model.NewAPIError(http.StatusBadGateway, "native_unavailable", "native v3 replay unavailable"), false)
+		}
+		return stream, nil
+	}
+	if mayCompress {
+		return newSummaryProgressStream(ctx, "v3", startReplay), true
+	}
+	stream, err := startReplay(ctx)
+	return stream, err == nil && stream != nil
+}
+
+// buildV3CommitBody 构造一次纯工具回灌 commit 的请求体与 NativeTurn，供纯 commit 分支与插话两步 Step 1 共用。
+func (p *Provider) buildV3CommitBody(ctx context.Context, session *upstream.NativeSession, matched []map[string]any, contents map[string]string, messages []model.Message, acct *model.AccountRef, device account.DeviceProfile, token string, backMap map[string]string, subagent *upstream.SubagentTarget, resolved *upstream.ResolvedModel) (map[string]any, *upstream.NativeTurn) {
+	failed := map[string]bool{}
+	failedMessages := map[string]string{}
+	toolImages := map[string][]map[string]any{}
+	resultMsgs := upstream.PendingToolResultMessages(session, messages)
+	for _, item := range matched {
+		callID := strValue(item["id"])
+		text := contents[callID]
+		if len(text) > 15000 {
+			p.toolResults.Put(callID, text)
+		}
+		if msg, ok := resultMsgs[callID]; ok {
+			if toolResultFailedMessage(msg) {
+				failed[callID] = true
+				failedMessages[callID] = strings.TrimSpace(upstreamTextOfMessage(msg))
+			}
+			urls := upstream.CollectImageURLs([]model.Message{msg})
+			for _, url := range urls {
+				if id := uploadWithCtx(ctx, p, acct.ID, token, acct.UserID, device, url); id != "" {
+					toolImages[callID] = append(toolImages[callID], nativeToolCommitImage(id, url))
+				}
+			}
+		}
+	}
+	commitPending := mergeUndeclaredCommitPendingFor(session, matched, contents, failed, backMap, subagent)
+	seq := session.RequestSeq + 1
+	// UserMessageID 存的是本轮 create 的 session_id（计费与 usage 按它聚合 create+commit）。
+	usageSession := session.UserMessageID
+	if usageSession == "" {
+		usageSession = session.ConversationID
+	}
+	turn := &upstream.NativeTurn{
+		ConversationID: session.ConversationID, SessionID: usageSession,
+		TaskID: session.TaskID, AgentRunID: session.AgentRunID, RequestSeq: seq, Protocol: "v3",
+		HistoryIDs: append([]string(nil), session.HistoryIDs...),
+	}
+	body := upstream.NativeBuildCommitBody(upstream.CommitOptions{
+		ConversationID: session.ConversationID, TaskID: session.TaskID, WindowType: nativeWindowType(resolved),
+		Pending: commitPending, Contents: contents, Failed: failed, FailedMessages: failedMessages,
+		UserID: acct.UserID, DeviceID: device.DeviceID, Images: toolImages,
+	})
+	return body, turn
 }
 
 func clientToolDeclared(tools []model.Tool, name string) bool {
@@ -295,12 +360,6 @@ func clientToolDeclared(tools []model.Tool, name string) bool {
 		}
 	}
 	return false
-}
-
-// mergeUndeclaredCommitPending 把上一轮未下发给客户端的未声明调用并入本次 commit：
-// 客户端只会回传已声明工具的结果，未声明调用不一起回灌结果就会在上游 task 里一直悬空。
-func mergeUndeclaredCommitPending(session *upstream.NativeSession, matched []map[string]any, contents map[string]string, failed map[string]bool) []map[string]any {
-	return mergeUndeclaredCommitPendingFor(session, matched, contents, failed, nil, nil)
 }
 
 func mergeUndeclaredCommitPendingFor(session *upstream.NativeSession, matched []map[string]any, contents map[string]string, failed map[string]bool, backMap map[string]string, subagent *upstream.SubagentTarget) []map[string]any {
@@ -401,16 +460,6 @@ func (p *Provider) pickV3ResumeSession(sessions []*upstream.NativeSession, messa
 		}
 	}
 	return nil, nil
-}
-
-// queryV3HistoryState 续聊前向服务端查询缺失的 history_id；失败时返回错误，调用方照常续聊。
-func (p *Provider) queryV3HistoryState(ctx context.Context, acct *model.AccountRef, token string, device account.DeviceProfile, historyIDs []string) ([]string, error) {
-	if p == nil || acct == nil || len(historyIDs) == 0 {
-		return nil, nil
-	}
-	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	return upstream.NativeQueryHistoryState(qctx, p.client, p.cfg, p.endpoints, token, acct.UserID, device, historyIDs)
 }
 
 // syncV3HistoryState 把本轮新增的根代理 history_id 同步给服务端；失败只记日志，不阻断对话。
@@ -515,7 +564,8 @@ func randomHex(n int) string { return randomHexBytes(n) }
 // startNativeV3Stream 运行 V3 原生轮次并转换为统一 ChatEvent；支持内部工具代答。
 // contextPartial 表示本轮发往上游的 prompt 只是客户端请求的一部分（服务端续聊只发尾段，或全量重放被预算裁剪），
 // 上游上报的 prompt_tokens 才是模型真实上下文，网关据此豁免 inputFloor。
-func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatRequest, acct *model.AccountRef, token string, device account.DeviceProfile, convKey, modelKeyStr string, turn *upstream.NativeTurn, body map[string]any, path string, isCommit bool, backMap map[string]string, subagent *upstream.SubagentTarget, retries int, contextPartial bool, fullFallback func() (model.ChatStream, error), leaseRelease func()) (model.ChatStream, bool) {
+// contextTrimmed 仅标记网关侧因请求体预算对重放内容做了裁切（不含正常续聊只发尾段），用于日志展示。
+func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatRequest, acct *model.AccountRef, token string, device account.DeviceProfile, convKey, modelKeyStr string, turn *upstream.NativeTurn, body map[string]any, path string, isCommit bool, backMap map[string]string, subagent *upstream.SubagentTarget, retries int, contextPartial, contextTrimmed bool, fullFallback func() (model.ChatStream, error), leaseRelease func()) (model.ChatStream, bool) {
 	historyPromptChars := 0
 	if !isCommit && len(createBodyHistoryIDs(body)) == 0 {
 		historyPromptChars = createBodyPromptChars(body)
@@ -529,7 +579,7 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	s := &nativeChatStream{out: make(chan model.ChatEvent, 32), cancel: cancel, ctx: streamCtx, channel: "v3", usageID: turn.UsageID(), convID: turn.ConversationID, leaseRelease: leaseRelease}
-	// 续接轮次回退文本桥时清理旧 V3 会话（含 pending），避免后续新工具结果再次匹配旧 pending 重复提交。
+	// 续接轮次回退时清理旧 V3 会话（含 pending），避免后续新工具结果再次匹配旧 pending 重复提交。
 	cleanupFallbackSession := func() {
 		if p == nil || p.nativeSessions == nil || !isCommit {
 			return
@@ -599,6 +649,9 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 					if contextPartial && outEv.Usage != nil {
 						outEv.ContextPartial = true
 					}
+					if contextTrimmed && outEv.Usage != nil {
+						outEv.ContextTrimmed = true
+					}
 					collected = append(collected, outEv)
 				}
 			}
@@ -614,6 +667,9 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 				for i := range collected {
 					if collected[i].Usage != nil {
 						collected[i].ContextCompacted = true
+						if localCompressed {
+							collected[i].ContextGatewayCompacted = true
+						}
 					}
 				}
 			}
@@ -641,7 +697,7 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 					s.emit(model.ChatEvent{Type: model.EventError, Err: nativeAccountFault(&model.APIError{Status: http.StatusBadGateway, Code: "native_fallback", Message: na.Message}, false)})
 					return
 				}
-				status := 502
+				status := http.StatusBadGateway
 				var ue *upstream.UpstreamError
 				if errors.As(err, &ue) {
 					if ue.Status > 0 {
@@ -652,7 +708,9 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 						p.clearNativeSessions(streamCtx, convKey, acct.ID, "v3", currentTurn.ConversationID)
 					}
 				}
-				s.emit(model.ChatEvent{Type: model.EventError, Err: nativeAccountFault(model.NewAPIError(status, "native_failed", err.Error()), status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError)})
+				apiErr := model.NewAPIError(status, "native_failed", err.Error())
+				apiErr.Cause = err
+				s.emit(model.ChatEvent{Type: model.EventError, Err: nativeAccountFault(apiErr, status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError)})
 				return
 			}
 			adapted := upstream.NativeAdapt(streamCtx, events, currentTurn, backMap, upstream.NativeAdaptOptions{Subagent: subagent})
@@ -678,6 +736,9 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 						return
 					}
 					code := strValue(data["code"])
+					if code == "missing_history" {
+						code = "history_missing"
+					}
 					message := strValue(data["message"])
 					status := classifyNativeError(code, message)
 					if n := intValue(data["status"]); n > 0 {
@@ -688,8 +749,11 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 						p.clearNativeSessions(streamCtx, convKey, acct.ID, "v3", currentTurn.ConversationID)
 					}
 					if code == "history_missing" {
-						// 服务端找不到上下文：清掉本账号的坏会话，错误交给网关换号后裁切重放。
+						// 服务端找不到上下文：清掉本账号的坏会话，固定 AccountFault=false + 502 交给网关换号重放，不冷却旧号。
 						p.clearNativeSessions(streamCtx, convKey, acct.ID, "v3", currentTurn.ConversationID)
+						s.emit(model.ChatEvent{Type: model.EventError, Err: nativeAccountFault(model.NewAPIError(http.StatusBadGateway, code, message), false)})
+						closeFn()
+						return
 					}
 					s.emit(model.ChatEvent{Type: model.EventError, Err: nativeAccountFault(model.NewAPIError(status, code, message), nativeErrorFault(data, code, message))})
 					closeFn()
@@ -705,9 +769,15 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 				for _, outEv := range tr.FeedEvent(name, data) {
 					if (streamCompacted || localCompressed) && outEv.Usage != nil {
 						outEv.ContextCompacted = true
+						if localCompressed {
+							outEv.ContextGatewayCompacted = true
+						}
 					}
 					if contextPartial && outEv.Usage != nil {
 						outEv.ContextPartial = true
+					}
+					if contextTrimmed && outEv.Usage != nil {
+						outEv.ContextTrimmed = true
 					}
 					if outEv.Type == model.EventTextDelta || outEv.Type == model.EventToolCallDelta {
 						hadPayload = true
@@ -838,7 +908,7 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 			// 下发给客户端的 tail 里剔除未声明调用，避免客户端收到未定义工具。
 			finalOut, hadError := translateTail(filterUndeclaredToolTail(tail, allowedIDs))
 			// 服务端续聊握手：一段请求（含内部代答子轮）结束后异步同步新增的根 history_id，不增加尾延迟。
-			if p.nativeContinuationEnabled() && !hadError && len(currentTurn.HistoryIDs) > turnHistoryStart {
+			if p.nativeContinuationEnabled() && !hadError && !inReplaySummaryInternal(streamCtx) && len(currentTurn.HistoryIDs) > turnHistoryStart {
 				newIDs := append([]string(nil), currentTurn.HistoryIDs[turnHistoryStart:]...)
 				go p.syncV3HistoryState(acct, token, device, newIDs)
 			}
@@ -861,22 +931,40 @@ func (p *Provider) startNativeV3Stream(ctx context.Context, req *model.ChatReque
 			if len(currentTurn.Pending) > 0 {
 				chainSig = upstream.PendingSessionBaseSig(req.Messages, currentTurn.Pending)
 			}
+			// 内部代答循环会把 currentTurn 切到新子轮指针：在发出尾事件（或关闭 out）前同步回调用方传入的 turn，
+			// 供插话两步 Step 1 读取最终 HistoryIDs / Pending / Completed（调用方读完流后才读该结构，无并发写）。
+			if turn != nil && currentTurn != turn {
+				*turn = *currentTurn
+			}
 			if hadError || !currentTurn.Completed {
-				// 断流/出错轮次不得把半截 Pending 覆盖到会话上；commit 不确定是否已被上游消费时同样清掉本地 pending，强制下轮全量重建。
-				p.clearNativeSessions(saveCtx, convKey, acct.ID, "v3", currentTurn.ConversationID)
+				// 纯续聊/重放取消或断流不删上次完整好书签（history_missing 与上下文超长已在上方专门分支清理）；
+				// 不 persist 半截状态。commit 工具回灌不确定上游是否已消费，仍清本地 pending 行避免重复回灌。
+				if isCommit {
+					p.clearNativeSessions(saveCtx, convKey, acct.ID, "v3", currentTurn.ConversationID)
+				}
 				saveCancel()
 				for _, outEv := range finalOut {
 					s.emit(outEv)
 				}
 				return
 			}
-			p.persistNativeSession(saveCtx, convKey, currentTurn.ConversationID, currentTurn.TaskID, currentTurn.AgentRunID, acct.ID, currentTurn.RequestSeq, currentTurn.Pending, "v3", "", currentTurn.SessionID, currentTurn.HistoryIDs, nil, nil, false, req.ConversationFamily, modelKeyStr, contSig, chainSig)
+			// 内部一次性总结请求：不落续聊书签、不算完整键、不写会话粘性绑定。
+			if inReplaySummaryInternal(streamCtx) {
+				saveCancel()
+				for _, outEv := range finalOut {
+					s.emit(outEv)
+				}
+				return
+			}
+			p.persistNativeSession(saveCtx, convKey, currentTurn.ConversationID, currentTurn.TaskID, currentTurn.AgentRunID, acct.ID, currentTurn.RequestSeq, currentTurn.Pending, "v3", "", currentTurn.SessionID, currentTurn.HistoryIDs, nil, nil, false, req.ConversationFamily, modelKeyStr, contSig, chainSig, "")
 			// 隐式会话第 1 轮：网关按不含助手回复的「临时键」计算 convKey，而第 2 轮请求历史里已带上助手回复，
 			// 网关会算出不同的「完整键」。这里用本轮实际回复按同一材料重算完整键，再落一份同样的会话，
 			// 并补上会话粘性绑定，保证第 2 轮起能接上同一服务端会话。
-			if fullKey, ok := p.postReplyConversationKey(req, s.textSnapshot()); ok && fullKey != convKey {
-				p.persistNativeSession(saveCtx, fullKey, currentTurn.ConversationID, currentTurn.TaskID, currentTurn.AgentRunID, acct.ID, currentTurn.RequestSeq, currentTurn.Pending, "v3", "", currentTurn.SessionID, currentTurn.HistoryIDs, nil, nil, false, req.ConversationFamily, modelKeyStr, contSig, chainSig)
-				p.BindConversationAccount(saveCtx, fullKey, acct.ID)
+			if p.nativeContinuationEnabled() {
+				if fullKey, ok := p.postReplyConversationKey(req, s.textSnapshot()); ok && fullKey != convKey {
+					p.persistNativeSession(saveCtx, fullKey, currentTurn.ConversationID, currentTurn.TaskID, currentTurn.AgentRunID, acct.ID, currentTurn.RequestSeq, currentTurn.Pending, "v3", "", currentTurn.SessionID, currentTurn.HistoryIDs, nil, nil, false, req.ConversationFamily, modelKeyStr, contSig, chainSig, "")
+					p.BindConversationAccount(saveCtx, fullKey, acct.ID)
+				}
 			}
 			saveCancel()
 			// 持久化完成后再放最终事件，避免后续请求在落库前续接旧状态。

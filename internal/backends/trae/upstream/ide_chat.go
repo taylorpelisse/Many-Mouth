@@ -665,38 +665,6 @@ func (t *Translator) IsFinalized() bool { return t.finalized }
 // Finalize 在流结束时收尾；未收到 done 会按错误产出，不再强制伪造 done。
 func (t *Translator) Finalize() []model.ChatEvent { return t.finalizeEvents() }
 
-// Feed 处理一条 SSE 事件，返回零个或多个 ChatEvent。
-func (t *Translator) Feed(ev SSEEvent) []model.ChatEvent {
-	t.initState()
-	dataStr := strings.TrimSpace(ev.Data)
-	if dataStr == "" {
-		return nil
-	}
-	if dataStr == "[DONE]" {
-		t.sawDone = true
-		return t.finalizeEvents()
-	}
-	data, orders, ok := parseOrderedJSONWithOrders([]byte(dataStr))
-	if !ok || data == nil {
-		return nil
-	}
-	if order := orders["params"]; len(order) > 0 {
-		data["params_order"] = order
-	}
-	name := strings.ToLower(strings.TrimSpace(ev.Name))
-	if name == "" {
-		if v, ok := data["event"].(string); ok {
-			name = strings.ToLower(strings.TrimSpace(v))
-		}
-	}
-	if name == "" {
-		if v, ok := data["type"].(string); ok {
-			name = strings.ToLower(strings.TrimSpace(v))
-		}
-	}
-	return t.FeedEvent(strings.ReplaceAll(name, "-", "_"), data)
-}
-
 // FeedEvent 处理事件名和已解析 JSON 数据，供原生适配层复用。
 func (t *Translator) FeedEvent(rawName string, data map[string]any) []model.ChatEvent {
 	t.initState()
@@ -961,7 +929,7 @@ func (t *Translator) finalizeEvents() []model.ChatEvent {
 		if t.contentFiltered {
 			// 内容被上游安全过滤：允许按已有事件正常收尾
 		} else if t.queueContinue {
-			out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(503, "queued", "upstream requested a queued retry before completing the turn")})
+			out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(http.StatusServiceUnavailable, "queued", "upstream requested a queued retry before completing the turn")})
 			return out
 		} else {
 			out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: model.NewAPIError(http.StatusBadGateway, "stream_incomplete", "upstream stream ended before the done event")})
@@ -969,12 +937,12 @@ func (t *Translator) finalizeEvents() []model.ChatEvent {
 		}
 	}
 	if t.ToolsRequired && len(t.calls) == 0 {
-		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(502, "tool_required", "model did not call a required tool")})
+		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(http.StatusBadGateway, "tool_required", "model did not call a required tool")})
 		return out
 	}
 	if t.ReasoningAsContent && len(t.calls) == 0 && !t.emittedContent && !t.contentFiltered && strings.TrimSpace(t.reasoning.Text) != "" {
 		if t.ToolsExpected {
-			out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(502, "reasoning_only", "model returned reasoning but no tool call")})
+			out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(http.StatusBadGateway, "reasoning_only", "model returned reasoning but no tool call")})
 			return out
 		}
 		if t.reasoning.Text != "" {
@@ -988,15 +956,15 @@ func (t *Translator) finalizeEvents() []model.ChatEvent {
 		if !t.droppedTruncatedCall {
 			msg = "model returned a tool call with invalid arguments"
 		}
-		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(502, "tool_call_failed", msg)})
+		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(http.StatusBadGateway, "tool_call_failed", msg)})
 		return out
 	}
 	if t.bareCallAttempt && len(t.calls) == 0 && !t.emittedContent && !t.contentFiltered {
-		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(502, "unrecognized_tool_call", "model returned an unrecognized tool call")})
+		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(http.StatusBadGateway, "unrecognized_tool_call", "model returned an unrecognized tool call")})
 		return out
 	}
 	if t.ToolsExpected && len(t.calls) == 0 && !t.emittedContent && !t.reasoningEmitted && !t.contentFiltered {
-		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(502, "empty_response", "model returned neither text nor a tool call")})
+		out = append(out, model.ChatEvent{Type: model.EventError, Truncated: t.droppedTruncatedCall, Err: nonAccountAPIError(http.StatusBadGateway, "empty_response", "model returned neither text nor a tool call")})
 		return out
 	}
 	out = append(out, model.ChatEvent{Type: model.EventFinish, FinishReason: t.computeFinishReason(), Truncated: t.droppedTruncatedCall})
@@ -1132,10 +1100,10 @@ func classifyUpstreamError(code, message string) int {
 	code = strings.TrimSpace(code)
 	lowerMsg := strings.ToLower(message)
 	if IsContextLengthExceeded(code, message) || IsMessageTooLong(code, message) {
-		return 400
+		return http.StatusBadRequest
 	}
 	if IsModelServiceUnavailable(code, message) {
-		return 503
+		return http.StatusServiceUnavailable
 	}
 	switch code {
 	case "401", "403":
@@ -1143,22 +1111,22 @@ func classifyUpstreamError(code, message string) int {
 			return n
 		}
 	case "1001", "1002", "20403", "20324", "20101", "20315", "20125", "20126", "20401":
-		return 401
+		return http.StatusUnauthorized
 	case "429", "4011":
-		return 429
+		return http.StatusTooManyRequests
 	}
 	if requestCodes[code] {
-		return 400
+		return http.StatusBadRequest
 	}
 	for _, marker := range requestMarkers {
 		if strings.Contains(lowerMsg, marker) {
-			return 400
+			return http.StatusBadRequest
 		}
 	}
 	if m := embeddedStatusRe.FindStringSubmatch(lowerMsg); len(m) == 2 {
 		if status, err := strconv.Atoi(m[1]); err == nil {
 			if status >= http.StatusBadRequest && status < http.StatusInternalServerError && status != http.StatusUnauthorized && status != http.StatusForbidden && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
-				return 400
+				return http.StatusBadRequest
 			}
 			if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests {
 				return status
@@ -1166,9 +1134,9 @@ func classifyUpstreamError(code, message string) int {
 		}
 	}
 	if busyCodes[code] {
-		return 503
+		return http.StatusServiceUnavailable
 	}
-	return 502
+	return http.StatusBadGateway
 }
 
 func stringField(m map[string]any, key string) string {

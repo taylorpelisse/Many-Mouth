@@ -247,12 +247,16 @@ func TestAffinityCapsDistinctAccountsPerConversation(t *testing.T) {
 	var ids []string
 	for i := 0; i < 5; i++ {
 		ids = append(ids, bindTestAccount(t, st, "user-cap-"+string(rune('a'+i))))
+		if i > 0 {
+			markAccountUnavailable(t, st, ids[i-1])
+		}
 		router.BindConversation(ctx, "conv-cap", ids[i])
 	}
 	if got := router.ConversationBoundAccounts(ctx, "conv-cap"); got != 5 {
 		t.Fatalf("bound accounts after 5 binds = %d, want 5", got)
 	}
-	// 重复绑定同一账号不计数。
+	// 重复绑定已在集合内的账号不计数（原绑定不可用时仍允许改绑）。
+	markAccountUnavailable(t, st, ids[4])
 	router.BindConversation(ctx, "conv-cap", ids[0])
 	if got := router.ConversationBoundAccounts(ctx, "conv-cap"); got != 5 {
 		t.Fatalf("rebinding same account changed count to %d, want 5", got)
@@ -261,16 +265,17 @@ func TestAffinityCapsDistinctAccountsPerConversation(t *testing.T) {
 	if got := router.affinityOrRotate(ctx, "conv-cap"); got != ids[0] {
 		t.Fatalf("affinity for in-set account = %q, want %q", got, ids[0])
 	}
-	// 第 6 个账号：BindConversation 仍成功，但不再形成粘性。
+	// 第 6 个账号：不再形成粘性，也不改写粘性行（避免粘性指向一个不被承认的账号）。
 	sixth := bindTestAccount(t, st, "user-cap-sixth")
+	markAccountUnavailable(t, st, ids[0])
 	router.BindConversation(ctx, "conv-cap", sixth)
-	if cur, _, ok := st.ConversationAffinity(ctx, "conv-cap"); !ok || cur != sixth {
-		t.Fatalf("BindConversation should still record binding: %q ok=%v", cur, ok)
+	if cur, _, ok := st.ConversationAffinity(ctx, "conv-cap"); !ok || cur != ids[0] {
+		t.Fatalf("binding should stay on last recorded account %q, got %q ok=%v", ids[0], cur, ok)
 	}
-	if got := router.affinityOrRotate(ctx, "conv-cap"); got != "" {
-		t.Fatalf("affinity for 6th account = %q, want empty (no new stickiness)", got)
+	if st.ConversationHasBoundAccount(ctx, "conv-cap", sixth) {
+		t.Fatal("6th account must not be recorded in bound-account history")
 	}
-	// 请求仍能正常选号（只是不粘）。
+	// 请求仍能正常选号。
 	if _, err := router.Pick(ctx, model.PickPolicy{ConversationKey: "conv-cap", Model: "ide-m"}); err != nil {
 		t.Fatalf("Pick after cap should still succeed: %v", err)
 	}
@@ -280,13 +285,34 @@ func TestAffinityCapsDistinctAccountsPerConversation(t *testing.T) {
 func TestMaxConversationAccountsDefaultsToFive(t *testing.T) {
 	st, router, _ := newAffinityTestRouter(t, RouterOptions{AffinityTTL: config.SecondsPerDay})
 	ctx := context.Background()
+	var last string
 	for i := 0; i < 5; i++ {
 		id := bindTestAccount(t, st, "user-def-"+string(rune('a'+i)))
+		if last != "" {
+			markAccountUnavailable(t, st, last)
+		}
 		router.BindConversation(ctx, "conv-def", id)
+		last = id
+	}
+	if got := router.ConversationBoundAccounts(ctx, "conv-def"); got != 5 {
+		t.Fatalf("bound accounts = %d, want 5", got)
 	}
 	sixth := bindTestAccount(t, st, "user-def-sixth")
+	markAccountUnavailable(t, st, last)
 	router.BindConversation(ctx, "conv-def", sixth)
-	if got := router.affinityOrRotate(ctx, "conv-def"); got != "" {
-		t.Fatalf("default cap not applied: affinity for 6th account = %q", got)
+	if st.ConversationHasBoundAccount(ctx, "conv-def", sixth) {
+		t.Fatal("default cap 5 not applied: 6th account recorded in bound-account history")
+	}
+	if cur, _, ok := st.ConversationAffinity(ctx, "conv-def"); !ok || cur != last {
+		t.Fatalf("default cap not applied: binding moved to %q ok=%v, want stay %q", cur, ok, last)
+	}
+}
+
+// markAccountUnavailable 把账号标成不可用（冷却），模拟换号场景；粘在可用账号上时不允许被其他账号抢走。
+func markAccountUnavailable(t *testing.T, st *Store, accountID string) {
+	t.Helper()
+	if _, err := st.DB().Write().ExecContext(context.Background(),
+		"UPDATE accounts SET status = 'cooldown', cooldown_until = 0 WHERE id = ?", accountID); err != nil {
+		t.Fatalf("mark account unavailable %s: %v", accountID, err)
 	}
 }

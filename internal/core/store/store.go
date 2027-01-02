@@ -844,6 +844,10 @@ var usageColumns = []columnDef{
 	{"truncated", "INTEGER NOT NULL DEFAULT 0"},
 	{"billing_type", "TEXT NOT NULL DEFAULT ''"},
 	{"context_compacted", "INTEGER NOT NULL DEFAULT 0"},
+	{"context_gateway_compacted", "INTEGER NOT NULL DEFAULT 0"},
+	{"context_trimmed", "INTEGER NOT NULL DEFAULT 0"},
+	// cached_inferred：0=非反推（默认/旧行），1=标准精度反推或上报，2=高精度反推；供缓存率先验筛选干净样本。
+	{"cached_inferred", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 var nativeSessionColumns = []columnDef{
@@ -858,6 +862,7 @@ var nativeSessionColumns = []columnDef{
 	{"model", "TEXT NOT NULL DEFAULT ''"},
 	{"cont_sig", "TEXT NOT NULL DEFAULT ''"},
 	{"chain_sig", "TEXT NOT NULL DEFAULT ''"},
+	{"deferred_followup", "TEXT NOT NULL DEFAULT ''"},
 }
 
 const schemaSQL = `
@@ -1078,6 +1083,9 @@ CREATE TABLE IF NOT EXISTS usage_events (
     reasoning_effort TEXT NOT NULL DEFAULT '',
     context_window INTEGER NOT NULL DEFAULT 0,
     context_compacted INTEGER NOT NULL DEFAULT 0,
+    context_gateway_compacted INTEGER NOT NULL DEFAULT 0,
+    context_trimmed INTEGER NOT NULL DEFAULT 0,
+    cached_inferred INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 
@@ -1196,6 +1204,8 @@ CREATE TABLE IF NOT EXISTS native_sessions (
     cont_sig TEXT NOT NULL DEFAULT '',
     -- 完整历史链签名（角色+正文+工具调用+图片）：续聊必须整条前缀一致，防止套话回复碰撞串话
     chain_sig TEXT NOT NULL DEFAULT '',
+    -- 待送插话正文：插话两步 Step 1 又产出客户端工具调用时暂存，等工具循环结束后在同会话补发
+    deferred_followup TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (conversation_key, conversation_id)
 );
 

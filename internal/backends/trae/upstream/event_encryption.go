@@ -122,19 +122,6 @@ func DecryptEncryptedHistory(obj map[string]any) (map[string]any, error) {
 	return out, nil
 }
 
-// DecryptModelExtraConfig 解密 model_extra_config 密文字符串并恢复为 JSON 对象。
-func DecryptModelExtraConfig(encoded string) (map[string]any, error) {
-	plain, err := DecryptEventEncryptedContent(encoded)
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	if err := json.Unmarshal(plain, &out); err != nil {
-		return nil, errors.New("invalid model extra config")
-	}
-	return out, nil
-}
-
 // EncryptedEventFieldNames 是官方 event_encryption 列出的附加加密字段。
 var EncryptedEventFieldNames = []string{
 	"model_extra_config",

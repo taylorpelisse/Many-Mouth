@@ -65,9 +65,9 @@ func TestBuildRegisterPayloadAlignsWithSDK(t *testing.T) {
 			t.Fatalf("missing query param %q: %#v", key, params)
 		}
 	}
-	plain, err := DecryptTC(encrypted)
+	plain, err := decryptTCForTest(encrypted)
 	if err != nil {
-		t.Fatalf("DecryptTC: %v", err)
+		t.Fatalf("decryptTCForTest: %v", err)
 	}
 	var body map[string]any
 	if err := json.Unmarshal(plain, &body); err != nil {

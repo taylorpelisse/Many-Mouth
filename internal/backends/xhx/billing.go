@@ -387,12 +387,22 @@ func (p *Provider) applyUsageBilling(ctx context.Context, requestID string, cred
 		deltaCredits, billedCached, billedPrompt, billedCount, now, day, usageProvider); err != nil {
 		return false
 	}
+	exhausted := false
 	if deltaCredits > 0 && accountID != "" {
 		if err := credit.DebitTx(ctx, tx, providerID, accountID, deltaCredits, requestID); err != nil {
 			return false
 		}
+		if avail, calibrated, err := credit.SnapshotAvailableTx(ctx, tx, providerID, accountID); err == nil && calibrated && avail <= 0 {
+			exhausted = true
+		}
 	}
-	return tx.Commit() == nil
+	if tx.Commit() != nil {
+		return false
+	}
+	if exhausted {
+		p.MarkSnapshotCreditExhausted(ctx, accountID)
+	}
+	return true
 }
 
 func (p *Provider) loadUsageRowForRequest(ctx context.Context, requestID string) map[string]any {

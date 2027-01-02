@@ -130,7 +130,7 @@ func activityHeaders(opts ActivityOptions, token string, device *account.DeviceP
 	return h
 }
 
-// paymentHeaders 构造账号/支付域（ide_user_ent_usage、ide_user_pay_status）请求头：
+// paymentHeaders 构造账号用量域（ide_user_ent_usage）请求头：
 // 动态抓包确认不发设备头，使用 Electron UA、app-version、x-user-region: CN 与标准 trace/SDK 头。
 func paymentHeaders(opts ActivityOptions, token string) map[string]string {
 	h := map[string]string{
@@ -152,78 +152,6 @@ func paymentHeaders(opts ActivityOptions, token string) map[string]string {
 		h["x-rust-request-timeout"] = timeout
 	}
 	return h
-}
-
-// modeInfoHeaders 构造 /api/v1/commercial/get_mode_info 的 Electron 侧请求头。
-// 动态抓包：x-app-id、x-ide-version、x-ide-version-code=20261224、x-ss-dp、
-// cache-control: no-store、package-type 与 Electron UA；不默认带 bridge/harness。
-func modeInfoHeaders(opts ActivityOptions, token string, device *account.DeviceProfile) map[string]string {
-	version := activityAppVersion(opts, device)
-	versionCode := strings.TrimSpace(opts.IDEVersionCode)
-	if versionCode == "" {
-		versionCode = config.DefaultTraeProfile().IDEVersionCode
-	}
-	appID := strings.TrimSpace(opts.AppID)
-	if appID == "" {
-		appID = DefaultAppID
-	}
-	h := map[string]string{
-		"Accept":             "*/*",
-		"Content-Type":       "application/json",
-		"Authorization":      "Cloud-IDE-JWT " + token,
-		"User-Agent":         config.TraeDesktopUserAgent(),
-		"app-version":        version,
-		"cache-control":      "no-store",
-		"package-type":       "stable_cn",
-		"x-app-id":           appID,
-		"x-ide-version":      version,
-		"x-ide-version-code": versionCode,
-		"x-lgw-req-sdk-type": "3",
-		"x-lscbd-aid":        "787976",
-		"x-lscbd-platform":   "windows",
-		"x-ss-dp":            "787976",
-	}
-	if device != nil {
-		if id := strings.TrimSpace(device.DeviceID); id != "" {
-			h["x-device-id"] = id
-		}
-		if cpu := firstNonEmpty(device.CPUManufacturer, device.CPU); strings.TrimSpace(cpu) != "" {
-			h["x-device-cpu"] = cpu
-		}
-		brand := SanitizeDeviceBrand(firstNonEmpty(device.DeviceModel, device.Brand))
-		if strings.TrimSpace(brand) != "" {
-			h["x-device-brand"] = brand
-		}
-		devType := firstNonEmpty(device.OSName, device.DeviceType)
-		if devType == "" {
-			devType = "windows"
-		}
-		h["x-device-type"] = devType
-		if device.OSVersion != "" {
-			h["x-os-version"] = device.OSVersion
-		}
-		if mid := strings.TrimSpace(device.MachineID); mid != "" {
-			h["x-machine-id"] = mid
-		}
-	}
-	if timeout := config.TraeActivityRustTimeout(); timeout != "" {
-		h["x-rust-request-timeout"] = timeout
-	}
-	return h
-}
-
-func modeInfoBody(params map[string]any) map[string]any {
-	body := mergeActivityParams(params)
-	if fn, _ := body["function"].(string); strings.TrimSpace(fn) == "" {
-		body["function"] = "chat_v3"
-	}
-	if _, ok := body["mode_type"]; !ok {
-		body["mode_type"] = 1
-	}
-	if _, ok := body["access_type"]; !ok {
-		body["access_type"] = 0
-	}
-	return body
 }
 
 // ActivityPost 调用活动接口并统一解析结果。
@@ -277,80 +205,13 @@ func activityPostURL(ctx context.Context, client *http.Client, url string, heade
 	ok := resp.StatusCode == http.StatusOK && (!hasCode || codeInt == 0)
 	msg := firstString(parsed, "message", "msg")
 	if msg == "" && !ok {
-		msg = "HTTP " + itoa(resp.StatusCode)
+		msg = "HTTP " + strconv.Itoa(resp.StatusCode)
 	}
 	return ActivityResult{
 		OK: ok, Status: resp.StatusCode, Code: code,
 		RateLimited: hasCode && CheckinRateLimitCodes[codeInt],
 		Message:     msg, Data: parsed, Raw: parsed,
 	}
-}
-
-func activityHostFallbackStatus(status int) bool {
-	return status == 0 || status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusGone || status == http.StatusNotImplemented || status >= http.StatusInternalServerError
-}
-
-func usageHosts(configured string) []string {
-	configured = strings.TrimRight(strings.TrimSpace(configured), "/")
-	defaultHost := strings.TrimRight(DefaultUsageAPIHost, "/")
-	legacyHost := strings.TrimRight(LegacyUsageAPIHost, "/")
-	bases := make([]string, 0, 2)
-	if configured != "" {
-		bases = append(bases, configured)
-	} else {
-		bases = append(bases, defaultHost)
-	}
-	// 保留旧域名回退：仅在使用默认逻辑域（或被环境变量显式覆盖为默认域）时兜底。
-	if legacyHost != "" && (configured == "" || configured == defaultHost) {
-		found := false
-		for _, base := range bases {
-			if base == legacyHost {
-				found = true
-				break
-			}
-		}
-		if !found {
-			bases = append(bases, legacyHost)
-		}
-	}
-	return bases
-}
-
-func activityPostHosts(ctx context.Context, client *http.Client, bases []string, path string, headers map[string]string, body map[string]any) ActivityResult {
-	var last ActivityResult
-	for _, base := range bases {
-		res := activityPostURL(ctx, client, strings.TrimRight(base, "/")+path, headers, body)
-		if res.OK || res.Status == http.StatusOK || !activityHostFallbackStatus(res.Status) {
-			return res
-		}
-		last = res
-	}
-	if last.Message == "" {
-		last.Message = "activity request failed"
-	}
-	return last
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }
 
 // checkinDeviceID 优先使用账号绑定的真实 device_id（对齐官方签到头），缺失时才回退派生值。
@@ -454,7 +315,7 @@ func SessionUsage(ctx context.Context, client *http.Client, opts ActivityOptions
 		status := resp.StatusCode
 		_ = resp.Body.Close()
 		if status != http.StatusOK {
-			last = ActivityResult{Status: status, Message: "HTTP " + itoa(status)}
+			last = ActivityResult{Status: status, Message: "HTTP " + strconv.Itoa(status)}
 			continue
 		}
 		data = bodyData
@@ -552,41 +413,6 @@ func UserInfo(ctx context.Context, client *http.Client, opts ActivityOptions, to
 	return ActivityResult{OK: true, Status: resp.StatusCode, Data: result}
 }
 
-const (
-	ActivityInfoPath              = "/trae/api/v2/ug/activity/info"
-	ActivityActionPath            = "/trae/api/v2/ug/activity/action"
-	CodeFissionGrantPath          = "/trae/api/v2/ug/code_fission/grant"
-	WorkFissionGrantPath          = "/trae/api/v2/ug/work_fission/grant"
-	UserPayStatusPath             = "/trae/api/v2/pay/ide_user_pay_status"
-	GrantWorkBenefitPath          = "/trae/api/v2/pay/grant_work_benefit"
-	SwitchCNBillingVersionPath    = "/trae/api/v2/pay/switch_cn_billing_version"
-	CommercialGetUserActivityPath = "/api/v1/commercial/get_user_activity"
-	ModeInfoPath                  = "/api/v1/commercial/get_mode_info"
-	CodeFissionActivityID         = "code_fission_202609"
-	DefaultActivityTraeClient     = "Lite"
-	DefaultActivityReqSource      = 1
-	LiteActivityReqSource         = 2
-)
-
-func activityReqSource(values ...int) int {
-	for _, v := range values {
-		if v > 0 {
-			return v
-		}
-	}
-	return DefaultActivityReqSource
-}
-
-func activityDeviceID(device *account.DeviceProfile, override string) string {
-	if strings.TrimSpace(override) != "" {
-		return strings.TrimSpace(override)
-	}
-	if device != nil {
-		return strings.TrimSpace(device.DeviceID)
-	}
-	return ""
-}
-
 func activityAppVersion(opts ActivityOptions, device *account.DeviceProfile) string {
 	if v := strings.TrimSpace(opts.IDEVersion); v != "" {
 		return v
@@ -597,124 +423,6 @@ func activityAppVersion(opts ActivityOptions, device *account.DeviceProfile) str
 		}
 	}
 	return DefaultIDEVersion
-}
-
-func activityTraeClient(opts ActivityOptions) string {
-	if v := strings.TrimSpace(opts.TraeClient); v != "" {
-		return v
-	}
-	return DefaultActivityTraeClient
-}
-
-func mergeActivityParams(params map[string]any) map[string]any {
-	body := make(map[string]any, len(params)+4)
-	for k, v := range params {
-		body[k] = v
-	}
-	return body
-}
-
-// ActivityInfo 拉取活动信息（响应需含 commercial_activities 数组）。
-func ActivityInfo(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, reqSource ...int) ActivityResult {
-	body := map[string]any{
-		"version_code": activityAppVersion(opts, device),
-		"req_source":   activityReqSource(reqSource...),
-	}
-	return ActivityPost(ctx, client, opts, token, device, ActivityInfoPath, body, nil)
-}
-
-// ActivityAction 执行活动动作；activity_id 必填，code_fission_202609 走专用发放接口。
-func ActivityAction(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, activityID string, params map[string]any, reqSource ...int) ActivityResult {
-	activityID = strings.TrimSpace(activityID)
-	if activityID == "" {
-		return ActivityResult{Message: "activity_id is required"}
-	}
-	if activityID == CodeFissionActivityID {
-		return CodeFissionGrant(ctx, client, opts, token, device, activityID)
-	}
-	body := mergeActivityParams(params)
-	body["activity_id"] = activityID
-	body["req_source"] = activityReqSource(reqSource...)
-	return ActivityPost(ctx, client, opts, token, device, ActivityActionPath, body, nil)
-}
-
-// CodeFissionGrant 领取代码裂变奖励。
-func CodeFissionGrant(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, activityID string) ActivityResult {
-	activityID = strings.TrimSpace(activityID)
-	if activityID == "" {
-		return ActivityResult{Message: "activity_id is required"}
-	}
-	return ActivityPost(ctx, client, opts, token, device, CodeFissionGrantPath,
-		map[string]any{"activity_id": activityID}, nil)
-}
-
-// WorkFissionGrant 领取作品裂变奖励。
-func WorkFissionGrant(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, activityID string, params map[string]any) ActivityResult {
-	activityID = strings.TrimSpace(activityID)
-	if activityID == "" {
-		return ActivityResult{Message: "activity_id is required"}
-	}
-	body := mergeActivityParams(params)
-	body["activity_id"] = activityID
-	return ActivityPost(ctx, client, opts, token, device, WorkFissionGrantPath, body, nil)
-}
-
-// UserPayStatus 查询用户付费状态。
-func UserPayStatus(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile) ActivityResult {
-	clientType := strings.TrimSpace(opts.TraeClient)
-	if clientType == "" {
-		clientType = "IDE"
-	}
-	body := map[string]any{
-		"trae_client": clientType,
-		"device_id":   activityDeviceID(device, ""),
-	}
-	return ActivityPost(ctx, client, opts, token, nil, UserPayStatusPath, body, paymentHeaders(opts, token))
-}
-
-// GrantWorkBenefit 发放作品权益（官方 retry:2，由调用方按需重试）。
-func GrantWorkBenefit(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, deviceID string) ActivityResult {
-	body := map[string]any{
-		"trae_client": activityTraeClient(opts),
-		"device_id":   activityDeviceID(device, deviceID),
-	}
-	return ActivityPost(ctx, client, opts, token, device, GrantWorkBenefitPath, body, nil)
-}
-
-// SwitchCNBillingVersion 切换国内计费版本。
-func SwitchCNBillingVersion(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, reqSource int, clientVersion string) ActivityResult {
-	src := activityReqSource(reqSource)
-	version := strings.TrimSpace(clientVersion)
-	if version == "" {
-		version = activityAppVersion(opts, device)
-	}
-	body := map[string]any{
-		"trae_client":    activityTraeClient(opts),
-		"device_id":      activityDeviceID(device, ""),
-		"req_source":     src,
-		"client_version": version,
-	}
-	return ActivityPost(ctx, client, opts, token, device, SwitchCNBillingVersionPath, body, nil)
-}
-
-// CommercialGetUserActivity 查询用户活动/商业化状态（LLM/agent 域）。
-func CommercialGetUserActivity(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, params map[string]any) ActivityResult {
-	if client == nil {
-		client = egress.NewHTTPClient(30 * time.Second)
-	}
-	body := mergeActivityParams(params)
-	return activityPostHosts(ctx, client, usageHosts(opts.UsageAPIHost), CommercialGetUserActivityPath,
-		activityHeaders(opts, token, device), body)
-}
-
-// GetModeInfo 查询当前模式信息（LLM/agent 域）。
-func GetModeInfo(ctx context.Context, client *http.Client, opts ActivityOptions, token string, device *account.DeviceProfile, params map[string]any) ActivityResult {
-	if client == nil {
-		client = egress.NewHTTPClient(30 * time.Second)
-	}
-	body := modeInfoBody(params)
-	return activityPostHosts(ctx, client, usageHosts(opts.UsageAPIHost), ModeInfoPath,
-		modeInfoHeaders(opts, token, device), body)
 }
 
 // exactSessionCredits 从 usage_group_details[].credits_by_source 取 5 位小数的精确积分；

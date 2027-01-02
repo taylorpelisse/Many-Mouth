@@ -21,6 +21,8 @@ type Options struct {
 	PreviousResponseID string
 	ParallelToolCalls  *bool
 	CustomTools        []string
+	Thinking           bool
+	Store              *bool
 }
 
 var ErrNotImplemented = errors.New("not implemented")
@@ -74,6 +76,7 @@ type ResponsesNonStreamOptions struct {
 	CustomTools        []string
 	ParallelToolCalls  *bool
 	MaxOutputTokens    int
+	Store              *bool
 }
 
 // ResponsesNonStreamResult 是编码后的非流式 Responses 结果，同时携带落历史所需对象。

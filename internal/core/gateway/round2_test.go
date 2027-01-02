@@ -144,7 +144,7 @@ func TestPostProcessStreamForwardsToolEventsImmediately(t *testing.T) {
 		{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, Arguments: `y"}`}},
 		{Type: model.EventFinish, FinishReason: "tool_calls"},
 	}}
-	pp := newPostProcessStream(req, inner, nil, false)
+	pp := newPostProcessStream(req, inner, nil)
 	ctx := context.Background()
 	ev1, err := pp.Next(ctx)
 	if err != nil || ev1.Type != model.EventToolCallDelta || ev1.ToolCall == nil || ev1.ToolCall.ID != "c1" || ev1.ToolCall.Name != "f" {

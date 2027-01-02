@@ -62,7 +62,12 @@ var (
 	UploadLimits      = map[string]int64{"image": 15 * 1024 * 1024, "video": 100 * 1024 * 1024}
 	MaxImageRefs      = 2
 	MaxVideoRefs      = 2
-	retryHostStatuses = map[int]bool{404: true, 405: true, 408: true, 410: true, 429: true, 500: true, 501: true, 502: true, 503: true, 504: true}
+	retryHostStatuses = map[int]bool{
+		http.StatusNotFound: true, http.StatusMethodNotAllowed: true, http.StatusRequestTimeout: true,
+		http.StatusGone: true, http.StatusTooManyRequests: true, http.StatusInternalServerError: true,
+		http.StatusNotImplemented: true, http.StatusBadGateway: true, http.StatusServiceUnavailable: true,
+		http.StatusGatewayTimeout: true,
+	}
 )
 
 // ImageSign 计算 text_to_image 请求签名。
@@ -112,53 +117,6 @@ func ImageSizeError(value string) string {
 		return fmt.Sprintf("高分辨率尺寸面积至少 3,686,400 像素（约 2560×1440），当前 %d×%d 只有 %d 像素", w, h, w*h)
 	}
 	return ""
-}
-
-func evenUp(value float64) int {
-	n := int(math.Ceil(value))
-	if n%2 == 1 {
-		n++
-	}
-	return n
-}
-
-func fitImageSize(width, height int) string {
-	scale := 1.0
-	area := float64(width * height)
-	if area < ImageMinArea {
-		scale = math.Sqrt(float64(ImageMinArea) / area)
-	}
-	longest := float64(max(width, height)) * scale
-	if longest > ImageMaxSide {
-		scale *= float64(ImageMaxSide) / longest
-	}
-	outW := min(ImageMaxSide, evenUp(float64(width)*scale))
-	outH := min(ImageMaxSide, evenUp(float64(height)*scale))
-	return fmt.Sprintf("%dx%d", outW, outH)
-}
-
-// SizeForRatio 按比例算一个满足最小面积的尺寸。
-func SizeForRatio(ratio string) string {
-	parts := strings.Split(strings.TrimSpace(ratio), ":")
-	if len(parts) != 2 {
-		return "2048x2048"
-	}
-	var w, h int
-	if _, err := fmt.Sscanf(parts[0], "%d", &w); err != nil || w <= 0 {
-		return "2048x2048"
-	}
-	if _, err := fmt.Sscanf(parts[1], "%d", &h); err != nil || h <= 0 {
-		return "2048x2048"
-	}
-	return fitImageSize(w, h)
-}
-
-// SizeForReference 按参考图宽高比放大到满足最小面积。
-func SizeForReference(width, height int) string {
-	if width <= 0 || height <= 0 {
-		return "2048x2048"
-	}
-	return fitImageSize(width, height)
 }
 
 func uploadMeta(kind string, raw []byte) (string, string, error) {
@@ -550,7 +508,18 @@ func (s *MediaStore) FailStale(ctx context.Context) int {
 const (
 	mediaConnectTimeout  = 30 * time.Second
 	mediaReadIdleTimeout = 300 * time.Second
+	mediaImageTimeout    = 120 * time.Second
 )
+
+// newImageHTTPClient 复用基础 client 的 Transport（保持既有连接池/代理语义），
+// 仅覆盖图片请求总超时。
+func newImageHTTPClient(base *http.Client) *http.Client {
+	client := &http.Client{Timeout: mediaImageTimeout}
+	if base != nil {
+		client.Transport = base.Transport
+	}
+	return client
+}
 
 // newVideoHTTPClient 对齐 httpx.Timeout(30, read=300)：连接与响应头 30s，
 // 读空闲 300s，避免长视频流被总超时截断。
@@ -1093,7 +1062,7 @@ func (s *MediaService) runImage(ctx context.Context, jobID string, acct *account
 	if highRes {
 		beforeBalance, hasBefore = s.creditSnapshot(ctx, token, dev)
 	}
-	client := &http.Client{Timeout: 120 * time.Second, Transport: s.HTTPClient.Transport}
+	client := newImageHTTPClient(s.HTTPClient)
 	var body []byte
 	contentType := ""
 	lastError := ""
@@ -1137,12 +1106,12 @@ func (s *MediaService) runImage(ctx context.Context, jobID string, acct *account
 			}
 			var respPayload map[string]any
 			if err := json.Unmarshal(data, &respPayload); err != nil {
-				fail(fmt.Errorf("%s", truncateBytesStr(data, 200)))
+				fail(errors.New(truncateBytesStr(data, 200)))
 				return
 			}
 			if code, ok := respPayload["code"]; ok && code != nil {
 				if n, isNum := toIntAny(code); !isNum || n != 0 {
-					fail(fmt.Errorf("%v", firstNonEmptyAny(respPayload["message"], code)))
+					fail(errors.New(fmt.Sprint(firstNonEmptyAny(respPayload["message"], code))))
 					return
 				}
 			}
@@ -1383,7 +1352,7 @@ func (s *MediaService) runVideo(ctx context.Context, jobID string, acct *account
 			case "error":
 				msg := firstNonEmptyAny(data["message"], data["error"], "upstream error event")
 				resp.Body.Close()
-				fail(fmt.Errorf("%v", msg))
+				fail(errors.New(fmt.Sprint(msg)))
 				return
 			case "result":
 				result = data
@@ -1749,8 +1718,7 @@ func toIntAny(v any) (int, bool) {
 		i, err := n.Int64()
 		return int(i), err == nil
 	case string:
-		var i int
-		if _, err := fmt.Sscanf(n, "%d", &i); err == nil {
+		if i, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
 			return i, true
 		}
 	}

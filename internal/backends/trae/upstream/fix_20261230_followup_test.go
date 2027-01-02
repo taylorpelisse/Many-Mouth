@@ -36,7 +36,7 @@ func TestHasFollowupInstructionInterleavings(t *testing.T) {
 			t.Errorf("%s: HasFollowupInstruction = %v, want %v", tc.name, got, tc.want)
 		}
 		if tc.want {
-			prompt := RenderMessages(tc.msgs, 0, nil, -1)
+			prompt := JoinNativeBlocks(RenderMessageBlocks(tc.msgs, nil, -1), 0)
 			if !strings.Contains(prompt, "别查了，直接告诉我现在几点") && strings.Contains(tc.name, "user") {
 				t.Errorf("%s: replay prompt lost user interjection: %s", tc.name, prompt)
 			}

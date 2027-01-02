@@ -17,7 +17,7 @@ func TestRecordStreamUsageUsesUpstreamCreditsAsBill(t *testing.T) {
 		PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120, CachedTokens: 60, Credits: &credits,
 	}
 	g.recordStreamUsage(req, chatOptions{endpoint: "/v1/chat/completions"}, &Auth{}, "acc-b1",
-		http.StatusOK, usage, 100, 10, time.Now().Add(-time.Second), "", 0, true, 10, false)
+		http.StatusOK, usage, 100, 10, time.Now().Add(-time.Second), "", 0, true, 10, false, false, false)
 	g.Close()
 
 	var storedCredits float64

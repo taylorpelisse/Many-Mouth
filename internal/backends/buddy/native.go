@@ -378,6 +378,29 @@ func rawAPIErrorReason(apiErr *model.APIError) string {
 }
 
 // saveZeroBilling 把 buddy_billing 快照余额同步压到 0，供账号页与临期面板立即反映耗尽。
+// MarkSnapshotCreditExhausted 在积分快照可用余额归零或上游刷新可用积分归零时直接进入积分耗尽停用，
+// 保留自动签到与后续积分刷新，按通用积分耗尽冻结设置到期恢复；手动停用与待重登账号不受影响。
+func (p *Provider) MarkSnapshotCreditExhausted(ctx context.Context, accountID string) {
+	if !p.nativeReady() || accountID == "" {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rec, err := p.accounts.Get(cctx, accountID)
+	if err != nil || rec == nil {
+		return
+	}
+	if rec.Status != account.StatusActive && rec.Status != account.StatusCooldown {
+		return
+	}
+	if p.db != nil {
+		_ = credit.SetZero(cctx, p.db, credit.ProviderBuddy, accountID)
+	}
+	reason := "积分快照余额归零"
+	_ = p.accounts.LogEvent(cctx, accountID, "credit_exhausted", reason)
+	_ = p.accounts.SetStatus(cctx, accountID, account.StatusDisabled, reason, time.Now().Unix()+p.creditExhaustedCooldownSeconds())
+}
+
 func (p *Provider) saveZeroBilling(ctx context.Context, accountID string) {
 	if p == nil || p.accounts == nil {
 		return

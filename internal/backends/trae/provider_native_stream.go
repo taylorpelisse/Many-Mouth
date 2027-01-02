@@ -385,7 +385,6 @@ type nativeChatStream struct {
 	toolIdx     int
 	toolIndexes map[string]int
 	done        atomic.Bool
-	finished    bool
 	channel     string
 	metaMu      sync.Mutex
 	usageID     string
@@ -469,8 +468,6 @@ func (s *nativeChatStream) emit(ev model.ChatEvent) {
 	}
 	s.out <- ev
 }
-
-func (s *nativeChatStream) finish() { s.finished = true }
 
 func (s *nativeChatStream) Next(ctx context.Context) (model.ChatEvent, error) {
 	if s.done.Load() {

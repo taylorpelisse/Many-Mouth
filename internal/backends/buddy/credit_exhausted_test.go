@@ -211,3 +211,57 @@ func TestBuddyCreditExhaustedSelectsAnotherAccount(t *testing.T) {
 	}
 	p.ReleaseAccount(acct.ID)
 }
+
+func TestBuddySnapshotCreditExhaustedMarkAndDebit(t *testing.T) {
+	p, db := newStatsTestProvider(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	statsTestSeed(t, p, account.Record{ID: "u-bsnap"}, false)
+	if _, err := credit.Sync(ctx, db, credit.ProviderBuddy, "u-bsnap", 5, ""); err != nil {
+		t.Fatal(err)
+	}
+	p.MarkSnapshotCreditExhausted(ctx, "u-bsnap")
+	rec, err := p.accounts.Get(ctx, "u-bsnap")
+	if err != nil || rec == nil {
+		t.Fatal(err)
+	}
+	if rec.Status != account.StatusDisabled || rec.CooldownUntil <= now {
+		t.Fatalf("not disabled with cooldown: %+v", rec)
+	}
+	cd1 := rec.CooldownUntil
+	time.Sleep(5 * time.Millisecond)
+	p.MarkSnapshotCreditExhausted(ctx, "u-bsnap")
+	if rec2, _ := p.accounts.Get(ctx, "u-bsnap"); rec2.CooldownUntil != cd1 {
+		t.Fatal("cooldown changed on repeated mark")
+	}
+
+	// 手动停用与待重登不覆盖。
+	statsTestSeed(t, p, account.Record{ID: "u-bman", Status: account.StatusDisabled, CooldownUntil: 0}, false)
+	p.MarkSnapshotCreditExhausted(ctx, "u-bman")
+	if r, _ := p.accounts.Get(ctx, "u-bman"); r.Status != account.StatusDisabled || r.CooldownUntil != 0 {
+		t.Fatalf("manual disabled overwritten: %+v", r)
+	}
+	statsTestSeed(t, p, account.Record{ID: "u-brel", Status: account.StatusRelogin}, false)
+	p.MarkSnapshotCreditExhausted(ctx, "u-brel")
+	if r, _ := p.accounts.Get(ctx, "u-brel"); r.Status != account.StatusRelogin {
+		t.Fatalf("relogin status overwritten: %+v", r)
+	}
+
+	// 结算扣减链路：校准余额 4，本地估算回灌 10 后归零 -> 进积分耗尽停用。
+	statsTestSeed(t, p, account.Record{ID: "u-bdebit"}, false)
+	if _, err := credit.Sync(ctx, db, credit.ProviderBuddy, "u-bdebit", 4, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Write().ExecContext(ctx,
+		`INSERT INTO usage_events(request_id,provider,account_id,model,endpoint,status,prompt_tokens,completion_tokens,total_tokens,cached_tokens,credits,billing_type,billing_ok,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"req-bud-zero", "buddy", "u-bdebit", "m1", "/v1/chat/completions", 200, 100, 50, 150, 0, 0, "unknown", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if !p.applyEstimatedUsageBilling(ctx, "req-bud-zero", 10) {
+		t.Fatal("applyEstimatedUsageBilling returned false")
+	}
+	if r, _ := p.accounts.Get(ctx, "u-bdebit"); r.Status != account.StatusDisabled || r.CooldownUntil <= now {
+		t.Fatalf("debit-crossed account not disabled: %+v", r)
+	}
+}

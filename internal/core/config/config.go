@@ -55,12 +55,18 @@ type Config struct {
 	NativeMasterKey string
 	// NativeContinuation 控制系统服务端续聊（V3/V5 跨用户轮复用服务端 history，设置项 native_continuation）。
 	NativeContinuation bool
+	// NativeMultiModelContinuation 控制切换模型时是否沿用服务端上下文（设置项 native_multi_model_continuation，默认 true）。
+	NativeMultiModelContinuation bool
+	// NativeSummaryParallel 控制非工作轮超预算分段压缩是否使用并发（设置项 native_summary_parallel，默认 false 顺序执行）。
+	NativeSummaryParallel bool
+	// NativeSummaryParallelWorkers 是分段压缩开启并行时的并发数（设置项 native_summary_parallel_workers，默认 3，最小 2）。
+	NativeSummaryParallelWorkers int
 
 	FirstTokenTimeout int
 	StreamHeartbeat   int
 	// StreamHeartbeatFailover 开启后，流式请求在换号重试期间以间隔心跳保活连接，避免客户端等待超时报错。
 	StreamHeartbeatFailover bool
-	// StreamSmooth 开启后，网关将密集连续到达的小分片簇与大块 delta 缓存后按实测节奏匀速下发；均匀细流直通，首字与结束排空不额外等待。
+	// StreamSmooth 开启后，网关按实测平均产字速率对成批到达的分片做速率匹配匀速下发，平滑上游波间停顿；均匀细流直通，结束前排空不延迟。
 	StreamSmooth bool
 	// AccountFailoverLimit 是单次请求最多换号次数；-1 表示自动取账号池账号数 - 1。
 	AccountFailoverLimit int
@@ -232,6 +238,9 @@ func Load(root string) (*Config, error) {
 		// V5 上游通道默认关闭（通道不稳定）；需要时用 TRAE_MOUTH_NATIVE_V5=1 或后台开关显式开启
 		NativeV5:                     EnvBool("TRAE_MOUTH_NATIVE_V5", false),
 		NativeContinuation:           EnvBool("TRAE_MOUTH_NATIVE_CONTINUATION", true),
+		NativeMultiModelContinuation: EnvBool("TRAE_MOUTH_NATIVE_MULTI_MODEL_CONTINUATION", true),
+		NativeSummaryParallel:        EnvBool("TRAE_MOUTH_NATIVE_SUMMARY_PARALLEL", false),
+		NativeSummaryParallelWorkers: envInt("TRAE_MOUTH_NATIVE_SUMMARY_PARALLEL_WORKERS", 3),
 		FirstTokenTimeout:            envInt("TRAE_MOUTH_FIRST_TOKEN_TIMEOUT", 60),
 		StreamHeartbeat:              envInt("TRAE_MOUTH_STREAM_HEARTBEAT", 15),
 		StreamHeartbeatFailover:      EnvBool("TRAE_MOUTH_STREAM_HEARTBEAT_FAILOVER", true),

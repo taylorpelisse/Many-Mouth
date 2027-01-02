@@ -28,7 +28,7 @@ var (
 
 // Python PERSISTED_SETTING_KEYS 对应的持久化键。
 var persistedSettingKeys = []string{
-	"models_list_ide", "models_list_solo", "models_list_agent", "models_merge_channels", "native_v5", "native_continuation", "auto_update", "auto_update_scope", "default_concurrency",
+	"models_list_ide", "models_list_solo", "models_list_agent", "models_merge_channels", "native_v5", "native_continuation", "native_multi_model_continuation", "native_summary_parallel", "native_summary_parallel_workers", "auto_update", "auto_update_scope", "default_concurrency",
 	"account_cooldown", "credit_exhausted_cooldown_trae", "credit_exhausted_cooldown_xhx", "credit_exhausted_cooldown_buddy", "account_failover_limit", "min_account_credits", "prefer_expiring_credits",
 	"token_refresh_enabled", "native_interval", "native_retries",
 	"account_rotation_credit_share", "first_token_timeout", "billing_window_seconds",
@@ -55,10 +55,13 @@ var settingsAllowed = map[string]bool{
 	"billing_scan_seconds": true, "model_catalog_ttl": true, "refresh_interval": true,
 	"reasoning_as_content": true, "reasoning_mapping": true,
 	"models_list_ide": true, "models_list_solo": true, "models_list_agent": true, "models_merge_channels": true,
-	"native_v5":              true,
-	"native_continuation":    true,
-	"native_available_tools": true,
-	"auto_update":            true, "auto_update_scope": true, "prewarm_catalogs": true,
+	"native_v5":                       true,
+	"native_continuation":             true,
+	"native_multi_model_continuation": true,
+	"native_summary_parallel":         true,
+	"native_summary_parallel_workers": true,
+	"native_available_tools":          true,
+	"auto_update":                     true, "auto_update_scope": true, "prewarm_catalogs": true,
 	"max_request_bytes": true, "tool_result_max_chars": true,
 	"history_max_chars": true, "history_max_messages": true,
 	"model_gateway": true, "auth_host": true,
@@ -83,6 +86,7 @@ var settingsIntKeys = map[string]bool{
 	"account_jitter_seconds": true, "schedule_jitter_minutes": true, "token_refresh_margin_hours": true, "native_retries": true,
 	"account_rotation_idle_seconds": true,
 	"conversation_affinity_ttl":     true, "native_history_ttl": true, "stream_heartbeat": true,
+	"native_summary_parallel_workers": true,
 }
 
 var settingsFloatKeys = map[string]bool{
@@ -93,7 +97,7 @@ var settingsFloatKeys = map[string]bool{
 var settingsPersistKeys = map[string]bool{
 	"models_list_ide": true, "models_list_solo": true, "models_list_agent": true, "models_merge_channels": true,
 	"ide_version":      true,
-	"ide_version_code": true, "native_v5": true, "native_continuation": true, "auto_update": true,
+	"ide_version_code": true, "native_v5": true, "native_continuation": true, "native_multi_model_continuation": true, "native_summary_parallel": true, "native_summary_parallel_workers": true, "auto_update": true,
 	"auto_update_scope": true, "default_concurrency": true, "account_cooldown": true,
 	"credit_exhausted_cooldown_trae": true, "credit_exhausted_cooldown_xhx": true, "credit_exhausted_cooldown_buddy": true,
 	"account_failover_limit": true, "min_account_credits": true, "prefer_expiring_credits": true,
@@ -197,8 +201,10 @@ func (a *Admin) settingsPayload() map[string]any {
 		"native_app_version": cfg.NativeAppVersion, "native_master_key": masked(cfg.NativeMasterKey),
 		"catalog_function":     "chat_v3",
 		"allow_unknown_models": false, "native_tools": true, "native_v5": cfg.NativeV5,
-		"native_continuation": cfg.NativeContinuation, "native_available_tools": cfg.NativeAvailableTools,
-		"auto_update": cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
+		"native_continuation": cfg.NativeContinuation, "native_multi_model_continuation": cfg.NativeMultiModelContinuation,
+		"native_summary_parallel": cfg.NativeSummaryParallel, "native_summary_parallel_workers": cfg.NativeSummaryParallelWorkers,
+		"native_available_tools": cfg.NativeAvailableTools,
+		"auto_update":            cfg.AutoUpdate, "auto_update_scope": cfg.AutoUpdateScope,
 		"send_max_tokens": false, "send_reasoning_effort": true, "sse_heartbeat": 0,
 		"model_cache_ttl": cfg.ModelCatalogTTL, "default_concurrency": cfg.DefaultConcurrency,
 		"account_max_concurrency": cfg.DefaultConcurrency, "account_cooldown_seconds": cfg.AccountCooldown,
@@ -302,8 +308,11 @@ func (a *Admin) settingsResponse(r *http.Request) map[string]any {
 		"reasoning_as_content": cfg.ReasoningAsContent, "reasoning_mapping": cfg.ReasoningMapping,
 		"strict_tool_args": true,
 		"native_tools":     true, "native_v5": cfg.NativeV5, "native_continuation": cfg.NativeContinuation,
-		"native_available_tools": cfg.NativeAvailableTools,
-		"auto_update_scope":      cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
+		"native_multi_model_continuation": cfg.NativeMultiModelContinuation,
+		"native_summary_parallel":         cfg.NativeSummaryParallel,
+		"native_summary_parallel_workers": cfg.NativeSummaryParallelWorkers,
+		"native_available_tools":          cfg.NativeAvailableTools,
+		"auto_update_scope":               cfg.AutoUpdateScope, "prewarm_catalogs": cfg.PrewarmCatalogs,
 		"max_request_bytes":     cfg.MaxRequestBytes,
 		"tool_result_max_chars": cfg.ToolResultMaxChars, "history_max_chars": cfg.HistoryMaxChars,
 		"history_max_messages": cfg.HistoryMaxMessages,
@@ -754,6 +763,19 @@ func (a *Admin) applySettingValue(key string, value any, sideEffects bool) (any,
 	case "native_continuation":
 		cfg.NativeContinuation = asBool(value)
 		return cfg.NativeContinuation, nil
+	case "native_multi_model_continuation":
+		cfg.NativeMultiModelContinuation = asBool(value)
+		return cfg.NativeMultiModelContinuation, nil
+	case "native_summary_parallel":
+		cfg.NativeSummaryParallel = asBool(value)
+		return cfg.NativeSummaryParallel, nil
+	case "native_summary_parallel_workers":
+		n, err := intOf()
+		if err != nil {
+			return value, err
+		}
+		cfg.NativeSummaryParallelWorkers = clampInt(n, 2, 10)
+		return cfg.NativeSummaryParallelWorkers, nil
 	case "reasoning_as_content":
 		cfg.ReasoningAsContent = asBool(value)
 		return cfg.ReasoningAsContent, nil

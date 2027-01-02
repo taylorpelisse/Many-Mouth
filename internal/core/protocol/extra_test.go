@@ -135,7 +135,7 @@ func TestAnthropicStreamMaxTokens(t *testing.T) {
 	items := parseSSE(t, all)
 	for _, item := range items {
 		if item.event == "content_block_delta" {
-			if d := asMap(t, item.data["delta"])["text"]; d != "你好" {
+			if d := asMap(t, item.data["delta"])["text"]; d != "你" {
 				t.Fatalf("unexpected text delta: %v", d)
 			}
 		}

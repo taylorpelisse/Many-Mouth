@@ -3,13 +3,8 @@ package trae
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"math"
-	"strings"
 	"testing"
 	"time"
 
@@ -136,101 +131,65 @@ func TestClassifyNativeErrorAuthCodes(t *testing.T) {
 	}
 }
 
-func TestAttachBillingSyncsUsageAndSpent(t *testing.T) {
-	db := newTestDB(t)
-	ctx := context.Background()
-	now := time.Now().Unix()
-	day := time.Now().Format("2006-01-02")
-	if _, err := db.Write().ExecContext(ctx,
-		"INSERT INTO usage_events(request_id, account_id, prompt_tokens, cached_tokens, credits, billing_ok, billing_type, created_at) VALUES(?,?,?,?,?,?,?,?)",
-		"req-1", "acct-1", 100, 0, 0, 0, "unknown", now); err != nil {
-		t.Fatalf("insert usage: %v", err)
-	}
-	if _, err := db.Write().ExecContext(ctx,
-		"INSERT INTO credit_balance(account_id, balance, spent, updated_at) VALUES(?,?,?,?)",
-		"acct-1", 100.0, 0.0, now); err != nil {
-		t.Fatalf("insert balance: %v", err)
-	}
-
-	attachBilling(db, "req-1", 30, 1.5, false)
-	var cached int
-	var credits float64
-	var billingOK int
-	var billingType string
-	if err := db.Read().QueryRowContext(ctx,
-		"SELECT cached_tokens, credits, billing_ok, billing_type FROM usage_events WHERE request_id = ?", "req-1").Scan(&cached, &credits, &billingOK, &billingType); err != nil {
-		t.Fatalf("read usage: %v", err)
-	}
-	if cached != 30 || math.Abs(credits-1.5) > 1e-9 || billingOK != 1 || billingType != "bill" {
-		t.Fatalf("usage = %d/%v/%d/%s", cached, credits, billingOK, billingType)
-	}
-	var dailyCached, dailyCredits, billedCached float64
-	var billedPrompt, billedCount int
-	if err := db.Read().QueryRowContext(ctx,
-		"SELECT cached_tokens, credits, billed_cached, billed_prompt, billed_count FROM usage_daily WHERE day = ?", day).Scan(&dailyCached, &dailyCredits, &billedCached, &billedPrompt, &billedCount); err != nil {
-		t.Fatalf("read daily: %v", err)
-	}
-	if dailyCached != 30 || math.Abs(dailyCredits-1.5) > 1e-9 || billedCached != 30 || billedPrompt != 100 || billedCount != 1 {
-		t.Fatalf("daily = %v/%v/%v/%d/%d", dailyCached, dailyCredits, billedCached, billedPrompt, billedCount)
-	}
-	var spent float64
-	if err := db.Read().QueryRowContext(ctx, "SELECT spent FROM credit_balance WHERE account_id = ?", "acct-1").Scan(&spent); err != nil {
-		t.Fatalf("read spent: %v", err)
-	}
-	if math.Abs(spent-1.5) > 1e-9 {
-		t.Fatalf("spent = %v, want 1.5", spent)
-	}
-
-	// 重复回灌只补差额，不重复累计 billed_* 与 spent。
-	attachBilling(db, "req-1", 40, 2.0, false)
-	if err := db.Read().QueryRowContext(ctx,
-		"SELECT cached_tokens, credits, billed_cached, billed_prompt, billed_count FROM usage_daily WHERE day = ?", day).Scan(&dailyCached, &dailyCredits, &billedCached, &billedPrompt, &billedCount); err != nil {
-		t.Fatalf("read daily 2: %v", err)
-	}
-	if dailyCached != 40 || math.Abs(dailyCredits-2.0) > 1e-9 || billedCached != 40 || billedPrompt != 100 || billedCount != 1 {
-		t.Fatalf("daily2 = %v/%v/%v/%d/%d", dailyCached, dailyCredits, billedCached, billedPrompt, billedCount)
-	}
-	if err := db.Read().QueryRowContext(ctx, "SELECT spent FROM credit_balance WHERE account_id = ?", "acct-1").Scan(&spent); err != nil {
-		t.Fatalf("read spent 2: %v", err)
-	}
-	if math.Abs(spent-2.0) > 1e-9 {
-		t.Fatalf("spent2 = %v, want 2.0", spent)
-	}
-}
-
-func TestEstimateCreditsForUsesCatalogCost(t *testing.T) {
+func TestEstimateCreditsForUsesEmpiricalUnitPriceWithoutInferLoop(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 	if err := db.SetSetting(ctx, "billing:estimate_coef", `{"a":1000,"b":10,"c":2000}`); err != nil {
 		t.Fatalf("set coef: %v", err)
 	}
-	payload := `{"groups":{"ide":{"models":[{"config_name":"m1","usage_cost":2.0}]}}}`
+	// 真实积分账单（积分来自上游扣费，缓存列是反推值 cached_inferred=2）：
+	// 1000 prompt 花 2 积分（单价 0.002/token）。
 	if _, err := db.Write().ExecContext(ctx,
-		"INSERT INTO model_catalog_snapshot(scope, payload, fetched_at, account_id) VALUES('ide',?,?,?)",
-		payload, time.Now().Unix(), "acct-1"); err != nil {
-		t.Fatalf("insert catalog: %v", err)
+		"INSERT INTO usage_events(request_id, account_id, model, prompt_tokens, cached_tokens, credits, billing_ok, billing_type, cached_inferred, created_at) "+
+			"VALUES('r1','acct-1','m1',1000,900,2.0,1,'bill',2,?)", time.Now().Unix()); err != nil {
+		t.Fatalf("insert bill: %v", err)
 	}
 	cached, credits := estimateCreditsFor(db, "acct-1", 1000, "m1", 500, 0)
-	if cached != 0 || math.Abs(credits-4.0) > 1e-9 {
-		t.Fatalf("estimate = %d/%v, want 0/4.0", cached, credits)
+	// 积分必须按实付单价算成 2.0（若走缓存公式会被反推缓存率带偏）。
+	if math.Abs(credits-2.0) > 1e-9 {
+		t.Fatalf("credits = %v, want 2.0 from empirical unit price", credits)
 	}
-	cached, credits = estimateCreditsFor(db, "acct-1", 1000, "m1", 500, 200)
-	if cached != 200 || math.Abs(credits-3.604) > 1e-9 {
-		t.Fatalf("estimate cached = %d/%v, want 200/3.604", cached, credits)
+	// 高精度未截断反推（cached_inferred=2）可进缓存率先验（900/1000），但积分仍只看实付单价 2.0。
+	if cached != 900 {
+		t.Fatalf("cached = %d, want 900 (clean high-precision inferred allowed in prior)", cached)
+	}
+	// standard 精度反推（cached_inferred=1）不进先验；干净非反推账单（cached_inferred=0）进先验。
+	if _, err := db.Write().ExecContext(ctx,
+		"INSERT INTO usage_events(request_id, account_id, model, prompt_tokens, cached_tokens, credits, billing_ok, billing_type, cached_inferred, created_at) "+
+			"VALUES('r_low','acct-1','m-other',10000,10000,50.0,1,'bill',1,?)", time.Now().Unix()); err != nil {
+		t.Fatalf("insert standard inferred bill: %v", err)
+	}
+	if _, err := db.Write().ExecContext(ctx,
+		"INSERT INTO usage_events(request_id, account_id, model, prompt_tokens, cached_tokens, credits, billing_ok, billing_type, cached_inferred, created_at) "+
+			"VALUES('r2','acct-1','m1',1000,200,3.0,1,'bill',0,?)", time.Now().Unix()); err != nil {
+		t.Fatalf("insert clean bill: %v", err)
+	}
+	cached, credits = estimateCreditsFor(db, "acct-1", 1000, "m1", 500, 0)
+	// 先验只统计 0 和 2：(900+200)/(1000+1000)=0.55 → 550；m1 积分仍只按 m1 实付单价 (2+3)/(1000+1000)=0.0025。
+	if cached != 550 || math.Abs(credits-2.5) > 1e-9 {
+		t.Fatalf("estimate with clean prior = %d/%v, want 550/2.5", cached, credits)
+	}
+	// 调用方显式传入上游缓存 token 时优先使用。
+	cached, _ = estimateCreditsFor(db, "acct-1", 1000, "m1", 500, 300)
+	if cached != 300 {
+		t.Fatalf("explicit cached = %d, want 300", cached)
 	}
 }
 
 func TestEstimateCreditsForNormalizesNativeModelKey(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	if err := db.SetSetting(ctx, "billing:estimate_coef", `{"a":1000,"b":10,"c":2000}`); err != nil {
-		t.Fatalf("set coef: %v", err)
-	}
+	// 目录价与经验实付单价同时存在时优先经验实付单价（不受 ide-/solo-/__max/:1m 前后缀影响匹配模型）。
 	payload := `{"groups":{"ide":{"models":[{"config_name":"deepseek-v4.1-flash-1214","usage_cost":2.0}]}}}`
 	if _, err := db.Write().ExecContext(ctx,
 		"INSERT INTO model_catalog_snapshot(scope, payload, fetched_at, account_id) VALUES('ide',?,?,?)",
 		payload, time.Now().Unix(), "acct-1"); err != nil {
 		t.Fatalf("insert catalog: %v", err)
+	}
+	if _, err := db.Write().ExecContext(ctx,
+		"INSERT INTO usage_events(request_id, account_id, model, prompt_tokens, cached_tokens, credits, billing_ok, billing_type, created_at) "+
+			"VALUES('r1','acct-1','deepseek-v4.1-flash-1214',1000,0,5.0,1,'bill',?)", time.Now().Unix()); err != nil {
+		t.Fatalf("insert bill: %v", err)
 	}
 	for _, modelName := range []string{
 		"ide-deepseek-v4.1-flash-1214__max",
@@ -238,8 +197,8 @@ func TestEstimateCreditsForNormalizesNativeModelKey(t *testing.T) {
 		"  IDE-DEEPSEEK-V4.1-FLASH-1214__MAX  ",
 	} {
 		cached, credits := estimateCreditsFor(db, "acct-1", 1000, modelName, 500, 0)
-		if cached != 0 || math.Abs(credits-4.0) > 1e-9 {
-			t.Fatalf("estimate(%q) = %d/%v, want 0/4.0 from catalog cost", modelName, cached, credits)
+		if cached != 0 || math.Abs(credits-5.0) > 1e-9 {
+			t.Fatalf("estimate(%q) = %d/%v, want 0/5.0 from empirical unit price", modelName, cached, credits)
 		}
 	}
 }
@@ -361,62 +320,25 @@ func TestCatalogVersionMatchesChangesWithConfig(t *testing.T) {
 	}
 }
 
-func TestComputeNativeHistoryLimitMeasuredRatioNoExtraShare(t *testing.T) {
-	upstream.RememberTextHistoryRatio("conv-ratio", 4, 1)
-	resolved := &upstream.ResolvedModel{Entry: map[string]any{"prompt_max_tokens": 5000}}
-	prompt := strings.Repeat("x", 12000)
-	limit := computeNativeHistoryLimit(prompt, resolved, 0.5, 0, "conv-ratio")
-	// input_limit 5000 * 0.5 = 2500 tokens, measured 4 chars/token => 10000 chars.
-	if limit != 10000 {
-		t.Fatalf("limit = %d, want 10000", limit)
-	}
-	resolved.Entry = map[string]any{"max_context": 2000, "max_output": 500}
+func TestPromptTokenLimitFromEntry(t *testing.T) {
+	resolved := &upstream.ResolvedModel{Entry: map[string]any{"max_context": 2000, "max_output": 500}}
 	if got := promptTokenLimit(resolved.Entry); got != 1500 {
 		t.Fatalf("promptTokenLimit = %d, want 1500", got)
 	}
 }
 
-func encryptTestEventPayload(t *testing.T, plain []byte) string {
-	t.Helper()
-	key, err := base64.StdEncoding.DecodeString(upstream.EventEncryptionProtocolKeyB64)
-	if err != nil {
-		t.Fatalf("decode key: %v", err)
+func TestComputeNativeHistoryLimitMeasuredRatioNoExtraShare(t *testing.T) {
+	resolved := &upstream.ResolvedModel{Entry: map[string]any{"max_context": 10000, "max_output": 2000}}
+	// promptTokenLimit=8000，cfgRatio=0.5 -> tokenBudget=4000。
+	// 先记住 2.0 字符/token 的实测比例，预算应为 4000*2.0=8000，而不是按估算比例（封顶 3.0）算出的 12000。
+	upstream.RememberTextHistoryRatio("conv-ratio", 8000, 4000)
+	if got := computeNativeHistoryLimitForSize(20000, 20000, resolved, 0.5, 0, "conv-ratio"); got != 8000 {
+		t.Fatalf("measured ratio 2.0 budget = %d, want 8000", got)
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		t.Fatalf("new cipher: %v", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		t.Fatalf("new gcm: %v", err)
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		t.Fatalf("nonce: %v", err)
-	}
-	sealed := gcm.Seal(nil, nonce, plain, nil)
-	return base64.StdEncoding.EncodeToString(append(nonce, sealed...))
-}
-
-func TestPlainHistoryViewDecryptsWithoutMutation(t *testing.T) {
-	payload := []byte(`{"messages":{"raw_messages":[{"role":"user","content":"hi there"},{"role":"assistant","content":"hello"}]}}`)
-	history := map[string]any{
-		"history_id": "h-enc", "source": "user_input",
-		"encrypted_content": encryptTestEventPayload(t, payload), "encryption_version": float64(1),
-	}
-	session := &upstream.NativeSession{Histories: []map[string]any{history}}
-	sig, ok := v5LastAssistantSignature(session)
-	if !ok || sig.text != "hello" {
-		t.Fatalf("signature = %+v ok=%v, want hello", sig, ok)
-	}
-	if len(historyMessages(history)) != 2 {
-		t.Fatalf("historyMessages = %#v", historyMessages(history))
-	}
-	if _, leaked := history["messages"]; leaked {
-		t.Fatalf("encrypted history was mutated: %#v", history)
-	}
-	if history["encrypted_content"] == "" || history["encryption_version"] != float64(1) {
-		t.Fatalf("encrypted fields changed: %#v", history)
+	// 实测比例高于估算封顶 3.0 时直接按实测值换算，不再叠加额外份额。
+	upstream.RememberTextHistoryRatio("conv-ratio", 14000, 4000)
+	if got := computeNativeHistoryLimitForSize(20000, 20000, resolved, 0.5, 0, "conv-ratio"); got != 14000 {
+		t.Fatalf("measured ratio 3.5 budget = %d, want 14000", got)
 	}
 }
 

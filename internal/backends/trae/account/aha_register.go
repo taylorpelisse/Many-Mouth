@@ -14,7 +14,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -94,43 +93,6 @@ func EncryptTC(raw []byte) ([]byte, error) {
 	out := append(append([]byte{}, tcMagic...), random32...)
 	out = append(out, ciphertext...)
 	return out, nil
-}
-
-// DecryptTC 解密 tc 信封。
-func DecryptTC(body []byte) ([]byte, error) {
-	if len(body) < len(tcMagic)+32 || !bytes.Equal(body[:len(tcMagic)], tcMagic) {
-		return nil, errors.New("unexpected tc envelope")
-	}
-	random32 := body[len(tcMagic) : len(tcMagic)+32]
-	ciphertext := body[len(tcMagic)+32:]
-	key, iv := tcKDF(random32)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	if len(ciphertext)%aes.BlockSize != 0 {
-		return nil, errors.New("invalid tc ciphertext")
-	}
-	plain := make([]byte, len(ciphertext))
-	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, ciphertext)
-	payload, err := pkcs7Unpad(plain)
-	if err != nil {
-		return nil, err
-	}
-	if len(payload) < 64 {
-		return nil, errors.New("truncated tc payload")
-	}
-	digest, compressed := payload[:64], payload[64:]
-	check := sha512.Sum512(compressed)
-	if !bytes.Equal(check[:], digest) {
-		return nil, errors.New("tc digest mismatch")
-	}
-	r, err := gzip.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	return io.ReadAll(r)
 }
 
 func ahaIdentity(d DeviceProfile) (pcUUID, pcSerial, mac string) {

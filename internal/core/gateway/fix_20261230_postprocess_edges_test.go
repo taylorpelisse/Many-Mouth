@@ -70,7 +70,7 @@ func TestPostProcessLateIDAndArgsBeforeName(t *testing.T) {
 		{Type: model.EventToolCallDone, ToolCall: &model.ToolCallDelta{Index: 0, Done: true}},
 		{Type: model.EventFinish, FinishReason: "tool_calls"},
 	}}
-	pp := newPostProcessStream(toolReq("fn"), inner, nil, false)
+	pp := newPostProcessStream(toolReq("fn"), inner, nil)
 	evs := drainPostProcess(t, pp)
 	got := collectToolCallsFromEvents(evs)
 	want := map[string]string{"fn|call_late": `{"x":2}`}
@@ -93,7 +93,7 @@ func TestPostProcessMissingIDFallbackAndDuplicateDone(t *testing.T) {
 		{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, Name: "fn", Arguments: `{"a":2}`, Done: true}},
 		{Type: model.EventFinish, FinishReason: "tool_calls"},
 	}}
-	pp := newPostProcessStream(toolReq("fn"), inner, nil, false)
+	pp := newPostProcessStream(toolReq("fn"), inner, nil)
 	evs := drainPostProcess(t, pp)
 	got := collectToolCallsFromEvents(evs)
 	if len(got) != 1 {
@@ -118,7 +118,7 @@ func TestPostProcessTruncatedLengthNotOverriddenByToolCalls(t *testing.T) {
 		{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, ID: "c1", Name: "fn", Arguments: `{"a":"cut`}},
 		{Type: model.EventFinish, FinishReason: "length", Truncated: true},
 	}}
-	pp := newPostProcessStream(toolReq("fn"), inner, nil, false)
+	pp := newPostProcessStream(toolReq("fn"), inner, nil)
 	evs := drainPostProcess(t, pp)
 	var lastFinish string
 	for _, ev := range evs {
@@ -128,20 +128,6 @@ func TestPostProcessTruncatedLengthNotOverriddenByToolCalls(t *testing.T) {
 	}
 	if lastFinish != "length" {
 		t.Fatalf("finish reason = %q, want length", lastFinish)
-	}
-}
-
-func TestPostProcessCaseInsensitiveUniqueToolName(t *testing.T) {
-	inner := &mockStream{events: []model.ChatEvent{
-		{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, ID: "c1", Name: "Get_Weather", Arguments: `{"city":"北京"}`}},
-		{Type: model.EventToolCallDone, ToolCall: &model.ToolCallDelta{Index: 0, Done: true}},
-		{Type: model.EventFinish, FinishReason: "tool_calls"},
-	}}
-	pp := newPostProcessStream(toolReq("get_weather"), inner, nil, false)
-	evs := drainPostProcess(t, pp)
-	got := collectToolCallsFromEvents(evs)
-	if len(got) != 1 || got["get_weather|c1"] != `{"city":"北京"}` {
-		t.Fatalf("case-insensitive tool call lost: %+v", got)
 	}
 }
 

@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"math"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ func TestNativeBillingBeforeDoesNotBlockOnFetch(t *testing.T) {
 		<-release
 		return map[string]float64{"input_tokens": 150, "cached_tokens": 30, "credits": 3}, true
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, nil)
 	tracker.pollInterval = 10 * time.Millisecond
@@ -86,7 +87,7 @@ func TestNativeBillingTwoRoundsSettleOnce(t *testing.T) {
 	fetch := func(ctx context.Context, token, sessionID string) (map[string]float64, bool) {
 		return map[string]float64{"input_tokens": 150, "cached_tokens": 30, "credits": 2}, true
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, nil)
 	tracker.pollInterval = 5 * time.Millisecond
@@ -132,7 +133,7 @@ func TestNativeBillingEstimateThenRealRoundNotDoubleCount(t *testing.T) {
 	estimate := func(accountID string, promptTokens int, model string, completionTokens, cachedTokens int) (int, float64) {
 		return 7, 0.25
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, estimate)
 	tracker.pollInterval = 5 * time.Millisecond
@@ -230,7 +231,7 @@ func TestNativeBillingSingleWorkerPerSession(t *testing.T) {
 	defer tracker.Close()
 	ctx := context.Background()
 	for i := 0; i < 20; i++ {
-		req := "req-" + itoa(i)
+		req := "req-" + strconv.Itoa(i)
 		tracker.Before(ctx, "sess", "tok", req, "acct", "model")
 		tracker.After(ctx, "sess", req, 100, 100, 0, 1, 0)
 	}
@@ -271,7 +272,7 @@ func TestNativeBillingSameSessionSecondRoundAfterIdleRecordsDeltaOnly(t *testing
 		}
 		return map[string]float64{"input_tokens": 150, "cached_tokens": 30, "credits": 2}, true
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, nil)
 	tracker.pollInterval = 5 * time.Millisecond
@@ -334,7 +335,7 @@ func TestNativeBillingIdleStateTTLCleanup(t *testing.T) {
 	estimate := func(accountID string, promptTokens int, model string, completionTokens, cachedTokens int) (int, float64) {
 		return 1, 0.1
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, estimate)
 	tracker.idleTTL = 25 * time.Millisecond
@@ -399,7 +400,7 @@ func TestNativeBillingConcurrentBeforePreservesInflightRounds(t *testing.T) {
 	fetch := func(ctx context.Context, token, sessionID string) (map[string]float64, bool) {
 		return map[string]float64{"input_tokens": 150, "cached_tokens": 30, "credits": 3}, true
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, nil)
 	tracker.pollInterval = 5 * time.Millisecond
@@ -493,7 +494,7 @@ func TestNativeBillingEstimateFallbackAfterWindow(t *testing.T) {
 		estimateCalls.Add(1)
 		return 7, 0.25
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, estimate)
 	tracker.pollInterval = 5 * time.Millisecond
@@ -520,7 +521,7 @@ func TestNativeBillingIdleTTLConfigurationKeepsFloorWithinTTL(t *testing.T) {
 	fetch := func(ctx context.Context, token, sessionID string) (map[string]float64, bool) {
 		return map[string]float64{"input_tokens": 150, "cached_tokens": 30, "credits": 2}, true
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, nil)
 	tracker.pollInterval = 5 * time.Millisecond
@@ -590,7 +591,7 @@ func TestNativeBillingFetchCutoffKeepsNewRoundDuringFetch(t *testing.T) {
 		}
 		return map[string]float64{"input_tokens": 200, "cached_tokens": 40, "credits": 4}, true
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, nil)
 	tracker.pollInterval = 5 * time.Millisecond
@@ -647,7 +648,7 @@ func TestNativeBillingFetchCutoffTotalsAlreadyIncludeNewRound(t *testing.T) {
 		}
 		return totals, true
 	}
-	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool) {
+	tracker := NewNativeBillingTracker(fetch, func(requestID string, cachedTokens int, credits float64, estimated bool, _ int) {
 		injected <- billingInjectResult{requestID: requestID, cached: cachedTokens, credits: credits, estimated: estimated}
 	}, nil)
 	tracker.pollInterval = 5 * time.Millisecond

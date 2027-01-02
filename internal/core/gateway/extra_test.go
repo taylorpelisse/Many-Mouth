@@ -55,65 +55,13 @@ func TestReasoningAsContentMirror(t *testing.T) {
 		t.Fatalf("stream missing mirrored content: %s", srec.Body.String())
 	}
 
-	// 带工具但只出思考应报错而非镜像
+	// 带工具但只出思考：核心层不做裁决，照常镜像为正文（Trae 的 reasoning_only 由后端转译层产生）
 	treq := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"mock/test","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}]}`))
 	treq.Header.Set("Authorization", "Bearer sk-static")
 	trec := httptest.NewRecorder()
 	mux.ServeHTTP(trec, treq)
-	if trec.Code != http.StatusBadGateway || !strings.Contains(trec.Body.String(), "reasoning but no tool call") {
-		t.Fatalf("expected reasoning-only tool error, got %d %s", trec.Code, trec.Body.String())
-	}
-}
-
-func TestStrictToolArgs(t *testing.T) {
-	cfg := testConfig()
-	cfg.StrictToolArgs = true
-	db := newTestDB(t)
-	reg := provider.NewRegistry()
-	mp := &mockProvider{id: "mock", order: []string{"a1"}}
-	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
-		return &mockStream{events: []model.ChatEvent{
-			{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, ID: "c1", Name: "f", Arguments: `{"count":"3"}`, Done: true}},
-			{Type: model.EventFinish, FinishReason: "stop"},
-		}}, nil
-	}
-	_ = reg.Register(mp)
-	g := New(cfg, db, reg, nil)
-	mux := http.NewServeMux()
-	g.Routes(mux)
-	body := `{"model":"mock/test","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"count":{"type":"integer"}}}}}]}`
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer sk-static")
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `{\"count\":3}`) {
-		t.Fatalf("schema coercion failed: %d %s", rec.Code, rec.Body.String())
-	}
-
-	mp.open = func(req *model.ChatRequest, acct *model.AccountRef) (model.ChatStream, error) {
-		return &mockStream{events: []model.ChatEvent{
-			{Type: model.EventToolCallDelta, ToolCall: &model.ToolCallDelta{Index: 0, ID: "c1", Name: "f", Arguments: `{bad`, Done: true}},
-			{Type: model.EventFinish, FinishReason: "stop"},
-		}}, nil
-	}
-	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
-	req2.Header.Set("Authorization", "Bearer sk-static")
-	mux.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusBadGateway || !strings.Contains(rec2.Body.String(), "invalid arguments") {
-		t.Fatalf("strict invalid args: %d %s", rec2.Code, rec2.Body.String())
-	}
-
-	cfg.StrictToolArgs = false
-	g2 := New(cfg, db, reg, nil)
-	mux2 := http.NewServeMux()
-	g2.Routes(mux2)
-	rec3 := httptest.NewRecorder()
-	req3 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
-	req3.Header.Set("Authorization", "Bearer sk-static")
-	mux2.ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusBadGateway {
-		t.Fatalf("strict tool args must stay enabled: %d %s", rec3.Code, rec3.Body.String())
+	if trec.Code != http.StatusOK || !strings.Contains(trec.Body.String(), "只有思考") {
+		t.Fatalf("expected reasoning mirrored without tool adjudication, got %d %s", trec.Code, trec.Body.String())
 	}
 }
 

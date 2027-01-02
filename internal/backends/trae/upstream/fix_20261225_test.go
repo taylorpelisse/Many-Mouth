@@ -73,43 +73,12 @@ func TestIDEHeadersOfficialDefaultsAndConfigurableHeaders(t *testing.T) {
 	}
 }
 
-func TestIDEConnectParamsAndRequest(t *testing.T) {
-	clearHeaderEnv(t)
-	if _, ok := IDEConnectParams(nil)["authorized_services"]; ok {
-		t.Fatal("authorized_services should not be sent when unconfigured")
-	}
-	t.Setenv("TRAE_AUTHORIZED_SERVICES", "svc-a")
-	params := IDEConnectParams(map[string]any{"foo": "bar"})
-	if params["authorized_services"] != "svc-a" || params["foo"] != "bar" {
-		t.Fatalf("connect params = %#v", params)
-	}
-
-	var gotPath string
-	var gotBody map[string]any
-	var gotHeader string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotHeader = r.Header.Get("X-Trae-Authorized-Services")
-		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &gotBody)
-		_, _ = io.WriteString(w, `{"code":0}`)
-	}))
-	defer srv.Close()
-	ep := Endpoints{ModelGateway: srv.URL, IDEVersion: "3.4.42"}
-	if _, err := IDEConnect(context.Background(), srv.Client(), ep, "tok", "uid", account.DeviceProfile{DeviceID: "d"}, map[string]any{"foo": "bar"}); err != nil {
-		t.Fatalf("IDEConnect: %v", err)
-	}
-	if gotPath != IDEConnectPath || gotHeader != "svc-a" || gotBody["authorized_services"] != "svc-a" {
-		t.Fatalf("path=%q header=%q body=%#v", gotPath, gotHeader, gotBody)
-	}
-}
-
 func TestNativeHeadersOptionalAndBridgeTransport(t *testing.T) {
 	clearHeaderEnv(t)
 	cfg := &config.Config{IDEVersion: "3.4.42"}
 	ep := DefaultEndpoints()
 	device := account.DeviceProfile{DeviceID: "dev", MachineID: "machine", DeviceModel: "83DG", OSName: "windows"}
-	base := nativeHeaders(context.Background(), cfg, ep, "tok", "uid", device, "pin", 100, 100000)
+	base := nativeHeadersForPath(context.Background(), cfg, ep, "tok", "uid", device, "pin", 100, 100000, NativeCreatePath)
 	for _, key := range []string{"x-harness-window-type", "x-web-id", "x-agent-debug-mode", "x-user-real-ip", "x-tunnel-id", "voice-conversation-id", "x-trae-mobile-commit-id"} {
 		if _, ok := base[key]; ok {
 			t.Fatalf("optional header %s should be absent without value", key)
@@ -126,7 +95,7 @@ func TestNativeHeadersOptionalAndBridgeTransport(t *testing.T) {
 	t.Setenv("TRAE_VOICE_CONVERSATION_ID", "voice-1")
 	t.Setenv("TRAE_MOBILE_COMMIT_ID", "commit-1")
 	device.WebID = "web-1"
-	headers := nativeHeaders(WithNativeFrontier(context.Background()), cfg, ep, "tok", "uid", device, "pin", 100, 100000)
+	headers := nativeHeadersForPath(context.Background(), cfg, ep, "tok", "uid", device, "pin", 100, 100000, NativeCreatePath)
 	checks := map[string]string{
 		"x-harness-window-type":   "IDE",
 		"x-web-id":                "web-1",
@@ -225,108 +194,13 @@ func TestActivityHeadersKeepRegisteredDevice(t *testing.T) {
 	if h["x-device-id"] != device.DeviceID {
 		t.Fatalf("activity headers must keep registered device id, got %q", h["x-device-id"])
 	}
-	mode := modeInfoHeaders(opts, "tok", device)
-	if mode["x-device-id"] != device.DeviceID || mode["x-machine-id"] != device.MachineID {
-		t.Fatalf("mode info headers must keep registered device ids: %#v", mode)
-	}
 	checkin := checkinHeaders(opts, "tok", "checkin-device", device)
 	if checkin["x-device-id"] != "checkin-device" {
 		t.Fatalf("checkin device id must stay per-account derived, got %q", checkin["x-device-id"])
 	}
 }
 
-func TestActivityAndCommercialEndpoints(t *testing.T) {
-	t.Setenv("TRAE_ACTIVITY_RUST_TIMEOUT", "")
-	type reqRecord struct {
-		path string
-		body map[string]any
-		auth string
-	}
-	var records []reqRecord
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		body := map[string]any{}
-		if len(raw) > 0 {
-			_ = json.Unmarshal(raw, &body)
-		}
-		records = append(records, reqRecord{path: r.URL.Path, body: body, auth: r.Header.Get("Authorization")})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"code":0,"data":{"ok":true}}`)
-	}))
-	defer srv.Close()
-	opts := ActivityOptions{AuthHost: srv.URL, UsageAPIHost: srv.URL, IDEVersion: "3.4.42"}
-	device := &account.DeviceProfile{DeviceID: "dev-1", DeviceModel: "83DG", OSName: "windows", AppVersion: "3.4.42"}
-	last := func() reqRecord { return records[len(records)-1] }
-
-	if res := ActivityInfo(context.Background(), srv.Client(), opts, "tok", device); !res.OK || last().path != ActivityInfoPath {
-		t.Fatalf("ActivityInfo res=%+v rec=%+v", res, last())
-	}
-	if last().body["version_code"] != "3.4.42" || last().body["req_source"] != float64(1) {
-		t.Fatalf("ActivityInfo body = %#v", last().body)
-	}
-
-	if res := ActivityAction(context.Background(), srv.Client(), opts, "tok", device, "act-1", map[string]any{"x": "y"}, 2); !res.OK || last().path != ActivityActionPath {
-		t.Fatalf("ActivityAction res=%+v rec=%+v", res, last())
-	}
-	if last().body["activity_id"] != "act-1" || last().body["x"] != "y" || last().body["req_source"] != float64(2) {
-		t.Fatalf("ActivityAction body = %#v", last().body)
-	}
-
-	if res := ActivityAction(context.Background(), srv.Client(), opts, "tok", device, CodeFissionActivityID, map[string]any{"ignored": true}); !res.OK || last().path != CodeFissionGrantPath {
-		t.Fatalf("code fission action res=%+v rec=%+v", res, last())
-	}
-	if len(last().body) != 1 || last().body["activity_id"] != CodeFissionActivityID {
-		t.Fatalf("code fission body = %#v", last().body)
-	}
-
-	if res := ActivityAction(context.Background(), srv.Client(), opts, "tok", device, "", nil); res.Message != "activity_id is required" {
-		t.Fatalf("empty activity action = %+v", res)
-	}
-
-	if res := WorkFissionGrant(context.Background(), srv.Client(), opts, "tok", device, "work-1", map[string]any{"extra": 3}); !res.OK || last().path != WorkFissionGrantPath {
-		t.Fatalf("WorkFissionGrant res=%+v rec=%+v", res, last())
-	}
-	if last().body["activity_id"] != "work-1" || last().body["extra"] != float64(3) {
-		t.Fatalf("WorkFissionGrant body = %#v", last().body)
-	}
-
-	if res := UserPayStatus(context.Background(), srv.Client(), opts, "tok", device); !res.OK || last().path != UserPayStatusPath {
-		t.Fatalf("UserPayStatus res=%+v rec=%+v", res, last())
-	}
-	if res := GrantWorkBenefit(context.Background(), srv.Client(), opts, "tok", device, "dev-override"); !res.OK || last().path != GrantWorkBenefitPath {
-		t.Fatalf("GrantWorkBenefit res=%+v rec=%+v", res, last())
-	}
-	if last().body["trae_client"] != "Lite" || last().body["device_id"] != "dev-override" {
-		t.Fatalf("GrantWorkBenefit body = %#v", last().body)
-	}
-
-	if res := SwitchCNBillingVersion(context.Background(), srv.Client(), opts, "tok", device, 2, ""); !res.OK || last().path != SwitchCNBillingVersionPath {
-		t.Fatalf("SwitchCNBillingVersion res=%+v rec=%+v", res, last())
-	}
-	if last().body["trae_client"] != "Lite" || last().body["device_id"] != "dev-1" || last().body["req_source"] != float64(2) || last().body["client_version"] != "3.4.42" {
-		t.Fatalf("SwitchCNBillingVersion body = %#v", last().body)
-	}
-
-	if res := CommercialGetUserActivity(context.Background(), srv.Client(), opts, "tok", device, map[string]any{"session_id": "s1"}); !res.OK || last().path != CommercialGetUserActivityPath {
-		t.Fatalf("CommercialGetUserActivity res=%+v rec=%+v", res, last())
-	}
-	if last().body["session_id"] != "s1" || last().auth != "Cloud-IDE-JWT tok" {
-		t.Fatalf("CommercialGetUserActivity rec = %+v", last())
-	}
-	if res := GetModeInfo(context.Background(), srv.Client(), opts, "tok", device, nil); !res.OK || last().path != ModeInfoPath {
-		t.Fatalf("GetModeInfo res=%+v rec=%+v", res, last())
-	}
-}
-
-func TestSessionUsageDefaultHostsAndLegacyFallback(t *testing.T) {
-	bases := usageHosts("")
-	if len(bases) != 2 || bases[0] != DefaultUsageAPIHost || bases[1] != LegacyUsageAPIHost {
-		t.Fatalf("default usage hosts = %#v", bases)
-	}
-	custom := usageHosts("https://custom.example")
-	if len(custom) != 1 || custom[0] != "https://custom.example" {
-		t.Fatalf("custom usage hosts = %#v", custom)
-	}
+func TestSessionUsage(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"user_usage_group_by_session":{"session_id":"s1","model_name":"m1","credits_float":1.25,"extra_info":{"input_token":10,"output_token":5,"cache_read_token":2}}}`)

@@ -27,7 +27,9 @@ func TestContinuationTailStripsTrailingAlmaNotification(t *testing.T) {
 		t.Fatal("contSig mismatch after stripping notification")
 	}
 
+	// 全链 chainSig 包含 system：两轮保持同一 system 前缀，单独验证末尾通知剥离不影响续聊。
 	turn1 := []model.Message{
+		sigTextMsg(model.RoleSystem, "新的情绪和时间上下文"),
 		sigTextMsg(model.RoleUser, "上云了吗"),
 	}
 	chainSig := historyChainSigWithReply(turn1, rawReply)
@@ -54,7 +56,7 @@ func TestNormalizeAssistantTextForSigOnlyStripsTrailingNotification(t *testing.T
 	}
 }
 
-func TestContinuationTailToleratesOlderToolHistoryCompaction(t *testing.T) {
+func TestContinuationTailRejectsOlderToolHistoryCompaction(t *testing.T) {
 	oldUser := sigTextMsg(model.RoleUser, "查一下云端日志")
 	oldCall := model.Message{
 		Role:      model.RoleAssistant,
@@ -68,27 +70,42 @@ func TestContinuationTailToleratesOlderToolHistoryCompaction(t *testing.T) {
 	contSig := assistantTextSig(rawReply)
 	chainSig := historyChainSigWithReply(beforeReply, rawReply)
 
-	// 客户端下一轮把超长工具输出压缩成归档占位符，并改写旧 tool_call 参数 JSON 空格。
+	// 前缀历史原样未动时仍可续聊（assistant 末尾 alma_notification 仍由 contSig/chainSigMessageHash 规范化）。
+	unchangedHistory := []model.Message{
+		oldUser, oldCall, oldTool, lastUser,
+		sigTextMsg(model.RoleAssistant, "看到 cut middle 报错。"),
+		sigTextMsg(model.RoleUser, "那怎么修"),
+	}
+	if tail, ok := continuationTail(unchangedHistory, contSig, chainSig); !ok || len(tail) != 1 || upstreamTextOfMessage(tail[0]) != "那怎么修" {
+		t.Fatalf("continuationTail with unchanged prefix = (%v, %v), want tail [那怎么修]", tail, ok)
+	}
+
+	// 全链签名下，客户端改写旧工具结果/参数或在中间插入折叠占位都属于历史分叉，必须拒绝续接。
 	compactedCall := model.Message{
 		Role:      model.RoleAssistant,
 		ToolCalls: []model.ToolCall{{ID: "call_1", Type: "function", Function: model.ToolFunction{Name: "Bash", Arguments: "{ \"command\": \"journalctl\" }"}}},
 	}
 	compactedTool := model.Message{Role: model.RoleTool, ToolCallID: "call_1", Content: []model.ContentPart{{Type: "text", Text: "[alma compacted 20000 chars — saved to archive.log]"}}}
-	clientHistory := []model.Message{
-		sigTextMsg(model.RoleUser, "[更早历史已折叠]"),
-		compactedCall,
-		compactedTool,
-		lastUser,
+	compactedOnly := []model.Message{
+		oldUser, compactedCall, compactedTool, lastUser,
 		sigTextMsg(model.RoleAssistant, "看到 cut middle 报错。"),
 		sigTextMsg(model.RoleUser, "那怎么修"),
 	}
-	tail, ok := continuationTail(clientHistory, contSig, chainSig)
-	if !ok || len(tail) != 1 || upstreamTextOfMessage(tail[0]) != "那怎么修" {
-		t.Fatalf("continuationTail with compacted older tool output = (%v, %v), want ok", tail, ok)
+	if _, ok := continuationTail(compactedOnly, contSig, chainSig); ok {
+		t.Fatal("continuationTail must reject compacted older tool history under full-chain signature")
+	}
+	withInsert := []model.Message{
+		sigTextMsg(model.RoleUser, "[更早历史已折叠]"),
+		oldUser, oldCall, oldTool, lastUser,
+		sigTextMsg(model.RoleAssistant, "看到 cut middle 报错。"),
+		sigTextMsg(model.RoleUser, "那怎么修"),
+	}
+	if _, ok := continuationTail(withInsert, contSig, chainSig); ok {
+		t.Fatal("continuationTail must reject inserted older message under full-chain signature")
 	}
 
-	// 最近一轮 user 锚点被改掉时必须拒绝续聊，防串会话。
-	wrongAnchor := append([]model.Message(nil), clientHistory...)
+	// 最近一轮 user 锚点被改掉时同样必须拒绝续聊。
+	wrongAnchor := append([]model.Message(nil), unchangedHistory...)
 	wrongAnchor[3] = sigTextMsg(model.RoleUser, "另一个对话的问题")
 	if _, ok := continuationTail(wrongAnchor, contSig, chainSig); ok {
 		t.Fatal("different recent user anchor must NOT continue")

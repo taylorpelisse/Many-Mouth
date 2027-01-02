@@ -237,11 +237,15 @@ func pruneStartup(db *store.DB, cfg *config.Config) {
 	if cfg != nil && cfg.ConversationAffinityTTL > 0 {
 		affinityTTL = int64(cfg.ConversationAffinityTTL)
 	}
-	_, _ = db.Write().Exec("DELETE FROM conversation_accounts WHERE updated_at < ?", now-affinityTTL)
 	nativeTTL := int64(24 * 3600)
 	if cfg != nil && cfg.NativeHistoryTTL > 0 {
 		nativeTTL = int64(cfg.NativeHistoryTTL)
 	}
+	// 服务端续聊开启时粘性需覆盖服务端历史保留期（与 trae.routerAffinityTTL 同口径），避免重启时提前清掉粘性。
+	if cfg != nil && cfg.NativeContinuation {
+		affinityTTL = nativeTTL
+	}
+	_, _ = db.Write().Exec("DELETE FROM conversation_accounts WHERE updated_at < ?", now-affinityTTL)
 	_, _ = db.Write().Exec("DELETE FROM native_sessions WHERE updated_at < ?", now-nativeTTL)
 }
 

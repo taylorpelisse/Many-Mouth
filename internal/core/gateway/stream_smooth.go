@@ -13,32 +13,37 @@ import (
 )
 
 const (
-	streamSmoothLargeRunes          = 24
-	streamSmoothClusterDeltaGap     = 8 * time.Millisecond
-	streamSmoothClusterBreakSilence = 130 * time.Millisecond
-	streamSmoothHoldWindow          = 60 * time.Millisecond
-	streamSmoothPieceRunes          = 16
-	streamSmoothMaxBufferedBytes    = 32 << 10
-	streamSmoothOpeningSpread       = 420 * time.Millisecond
-	streamSmoothMinMeasuredGap      = 50 * time.Millisecond
-	streamSmoothMaxMeasuredGap      = 10 * time.Second
-	streamSmoothSpreadFactor        = 1.18
-	streamSmoothMinSpread           = 120 * time.Millisecond
-	streamSmoothMaxSpread           = 2000 * time.Millisecond
-	streamSmoothMinHorizon          = 60 * time.Millisecond
-	streamSmoothMinEmitRunes        = 2
-	streamSmoothMaxEmitRunesPerTick = 48
-	streamSmoothMaxCarryRunes       = 48.0
-	streamSmoothTickInterval        = 16 * time.Millisecond
-	streamSmoothMaxTickDt           = 100 * time.Millisecond
-	streamSmoothMaxTickLag          = 50 * time.Millisecond
-	streamSmoothUpstreamBuffer      = 64
+	streamSmoothLargeRunes       = 24
+	streamSmoothClusterDeltaGap  = 8 * time.Millisecond
+	streamSmoothClusterMinDeltas = 3
+	streamSmoothHeadRunes        = 8
+	streamSmoothPieceRunes       = 16
+	streamSmoothMaxBufferedBytes = 32 << 10
+	streamSmoothRateWindow       = 3 * time.Second
+	streamSmoothRateMinSpan      = 600 * time.Millisecond
+	streamSmoothRateTauSeconds   = 1.5
+	streamSmoothDefaultRate      = 450.0
+	streamSmoothMinArrRate       = 80.0
+	streamSmoothMaxArrRate       = 2500.0
+	streamSmoothMinPlayRate      = 45.0
+	streamSmoothMinTargetLead    = 150 * time.Millisecond
+	streamSmoothMaxTargetLead    = 460 * time.Millisecond
+	streamSmoothLeadGapFactor    = 0.75
+	streamSmoothMaxHold          = 1400 * time.Millisecond
+	streamSmoothTickInterval     = 20 * time.Millisecond
+	streamSmoothMaxTickDt        = 100 * time.Millisecond
+	streamSmoothMaxTickLag       = 50 * time.Millisecond
+	streamSmoothUpstreamBuffer   = 64
+
+	smoothKindText      = 1
+	smoothKindReasoning = 2
 )
 
 type smoothPiece struct {
 	text      string
 	runes     int
 	reasoning bool
+	at        time.Time
 	meta      *model.ChatEvent
 }
 
@@ -58,22 +63,29 @@ func (p smoothPiece) event() model.ChatEvent {
 	return model.ChatEvent{Type: model.EventTextDelta, Text: p.text}
 }
 
-// streamSmoother 识别并抚平密集到达的小分片簇与大块 delta：
-// 非簇内的小 delta 且队列无积压时原样直通（均匀细流零附加延迟）；
-// 进入爆发簇后整簇收入队列，按实测簇间隔铺匀速出，避免一波流光后干等。
-// EOF/工具/错误边界立即排空，不改变结束时间。仅在 Next 调用方单 goroutine 内使用。
+// streamSmoother 速率匹配型流式平滑器，针对上游「一阵猛灌几百字 → 静默几百毫秒」的成批交付节奏：
+// 1) 用滑动时间窗（含波间静默）估计上游平均产字速率，队列有字时按该速率匀速播放，把每一波铺到下一波到来，不一口倒光再干等。
+// 2) 水位反馈调速：队列低于目标底水时放慢播放拉长续航，高于目标底水时加速播放收敛延迟；单字最长滞留由 maxHold 兜底。
+// 3) 队列空闲且非密集的分片原样直通（零附加延迟）；大块首片在到达当拍立即发出，结束/工具/错误/Synthetic 边界立即排空。
+// 仅在 Next 调用方单 goroutine 内使用。
 type streamSmoother struct {
-	queue          []smoothPiece
-	head           int
-	bufferedBytes  int
-	bufferedRunes  int
-	nextAt         time.Time
-	lastTickAt     time.Time
-	carryRunes     float64
-	holdUntil      time.Time
-	prevDeltaAt    time.Time
-	clusterStartAt time.Time
-	gapEWMA        time.Duration
+	queue         []smoothPiece
+	head          int
+	bufferedBytes int
+	bufferedRunes int
+	nextAt        time.Time
+	lastTickAt    time.Time
+	carryRunes    float64
+	prevDeltaAt   time.Time
+	tightCount    int
+	kind          int
+
+	samplesT     []time.Time
+	samplesN     []int
+	sampleHead   int
+	winRunes     int
+	arrRate      float64
+	burstGapEWMA time.Duration
 }
 
 func (s *streamSmoother) len() int { return len(s.queue) - s.head }
@@ -154,7 +166,7 @@ func (s *streamSmoother) popRunes(n int) []model.ChatEvent {
 	return out
 }
 
-func splitSmoothPieces(ev model.ChatEvent) []smoothPiece {
+func splitSmoothPieces(ev model.ChatEvent, at time.Time) []smoothPiece {
 	isReasoning := ev.Type == model.EventReasoningDelta
 	text := ev.Text
 	if isReasoning {
@@ -169,40 +181,64 @@ func splitSmoothPieces(ev model.ChatEvent) []smoothPiece {
 		i += w
 		cnt++
 		if cnt == streamSmoothPieceRunes {
-			pieces = append(pieces, smoothPiece{text: strings.Clone(text[start:i]), runes: cnt, reasoning: isReasoning})
+			pieces = append(pieces, smoothPiece{text: strings.Clone(text[start:i]), runes: cnt, reasoning: isReasoning, at: at})
 			start = i
 			cnt = 0
 		}
 	}
 	if start < len(text) {
-		pieces = append(pieces, smoothPiece{text: strings.Clone(text[start:]), runes: cnt, reasoning: isReasoning, meta: &meta})
+		pieces = append(pieces, smoothPiece{text: strings.Clone(text[start:]), runes: cnt, reasoning: isReasoning, at: at, meta: &meta})
 	} else if len(pieces) > 0 {
 		pieces[len(pieces)-1].meta = &meta
 	}
 	return pieces
 }
 
-func (s *streamSmoother) spreadWindow() time.Duration {
-	if s.gapEWMA <= 0 {
-		return streamSmoothOpeningSpread
+func (s *streamSmoother) pruneSamples(now time.Time) {
+	for s.sampleHead < len(s.samplesT) && now.Sub(s.samplesT[s.sampleHead]) > streamSmoothRateWindow {
+		s.winRunes -= s.samplesN[s.sampleHead]
+		s.sampleHead++
 	}
-	w := time.Duration(float64(s.gapEWMA) * streamSmoothSpreadFactor)
-	return min(max(w, streamSmoothMinSpread), streamSmoothMaxSpread)
+	if s.sampleHead >= 32 {
+		s.samplesT = append([]time.Time(nil), s.samplesT[s.sampleHead:]...)
+		s.samplesN = append([]int(nil), s.samplesN[s.sampleHead:]...)
+		s.sampleHead = 0
+	}
 }
 
-func (s *streamSmoother) runesPerSec(now time.Time) float64 {
-	if s.bufferedRunes <= 0 {
-		return 0
+func (s *streamSmoother) noteArrival(n int, now time.Time) {
+	s.samplesT = append(s.samplesT, now)
+	s.samplesN = append(s.samplesN, n)
+	s.winRunes += n
+	s.pruneSamples(now)
+}
+
+func (s *streamSmoother) arrivalRate(now time.Time, dt time.Duration) float64 {
+	if s.arrRate <= 0 {
+		s.arrRate = streamSmoothDefaultRate
 	}
-	base := s.clusterStartAt
-	if base.IsZero() {
-		base = now
+	s.pruneSamples(now)
+	if s.winRunes <= 0 || s.sampleHead >= len(s.samplesT) {
+		return s.arrRate
 	}
-	h := max(base.Add(s.spreadWindow()).Sub(now), streamSmoothMinHorizon)
-	return float64(s.bufferedRunes) / h.Seconds()
+	span := max(now.Sub(s.samplesT[s.sampleHead]), streamSmoothRateMinSpan)
+	inst := min(max(float64(s.winRunes)/span.Seconds(), streamSmoothMinArrRate), streamSmoothMaxArrRate)
+	alpha := min(max(dt.Seconds()/streamSmoothRateTauSeconds, 0), 1)
+	s.arrRate = s.arrRate*(1-alpha) + inst*alpha
+	return s.arrRate
+}
+
+func (s *streamSmoother) resetPace() {
+	s.nextAt = time.Time{}
+	s.lastTickAt = time.Time{}
+	s.carryRunes = 0
 }
 
 func (s *streamSmoother) push(ev model.ChatEvent, now time.Time) []model.ChatEvent {
+	// 网关注入的合成提示（排队/压缩中等）独立原样直通，绝不与其它分片切块合并或丢失 Synthetic 标记。
+	if ev.Synthetic {
+		return append(s.flush(), ev)
+	}
 	isTextDelta := ev.Type == model.EventTextDelta && ev.Text != ""
 	isReasoningDelta := ev.Type == model.EventReasoningDelta && ev.Reasoning != ""
 	if !isTextDelta && !isReasoningDelta {
@@ -212,49 +248,51 @@ func (s *streamSmoother) push(ev model.ChatEvent, now time.Time) []model.ChatEve
 		return []model.ChatEvent{ev}
 	}
 
+	kind := smoothKindText
 	text := ev.Text
 	if isReasoningDelta {
+		kind = smoothKindReasoning
 		text = ev.Reasoning
 	}
-	nRunes := utf8.RuneCountInString(text)
+
+	var out []model.ChatEvent
+	if s.kind != 0 && s.kind != kind {
+		out = append(out, s.flush()...)
+	}
 
 	dt := time.Duration(-1)
 	if !s.prevDeltaAt.IsZero() {
 		dt = max(now.Sub(s.prevDeltaAt), 0)
 	}
-	isLarge := nRunes >= streamSmoothLargeRunes
-	tightClusterDelta := dt >= 0 && dt <= streamSmoothClusterDeltaGap
-	inHold := now.Before(s.holdUntil)
-	hasBacklog := s.len() > 0
-
-	isNewCluster := s.prevDeltaAt.IsZero() || dt > streamSmoothClusterBreakSilence || (isLarge && !hasBacklog && !inHold)
-	if isNewCluster {
-		if !s.clusterStartAt.IsZero() && dt > streamSmoothClusterBreakSilence {
-			interval := now.Sub(s.clusterStartAt)
-			if interval >= streamSmoothMinMeasuredGap && interval <= streamSmoothMaxMeasuredGap {
-				if s.gapEWMA == 0 {
-					s.gapEWMA = interval
-				} else {
-					s.gapEWMA = (s.gapEWMA + interval) / 2
-				}
-			} else if interval > streamSmoothMaxMeasuredGap {
-				s.gapEWMA = 0
+	if dt >= 0 && dt <= streamSmoothClusterDeltaGap {
+		s.tightCount++
+	} else {
+		s.tightCount = 1
+		if dt > streamSmoothClusterDeltaGap {
+			cd := min(max(dt, 20*time.Millisecond), 1500*time.Millisecond)
+			if s.burstGapEWMA <= 0 {
+				s.burstGapEWMA = cd
+			} else {
+				s.burstGapEWMA = time.Duration(float64(s.burstGapEWMA)*0.7 + float64(cd)*0.3)
 			}
 		}
-		s.clusterStartAt = now
 	}
+	nRunes := utf8.RuneCountInString(text)
+	isLarge := nRunes >= streamSmoothLargeRunes
+	bursty := isLarge || s.tightCount >= streamSmoothClusterMinDeltas
 	s.prevDeltaAt = now
+	s.kind = kind
 
-	if !hasBacklog && !inHold && !isLarge && !tightClusterDelta {
-		return []model.ChatEvent{ev}
+	hadBacklog := s.len() > 0
+	if !hadBacklog && !bursty {
+		s.resetPace()
+		return append(out, ev)
 	}
 
-	s.pushPieces(splitSmoothPieces(ev))
-	s.holdUntil = now.Add(streamSmoothHoldWindow)
-
-	var out []model.ChatEvent
-	if isLarge && !inHold && !hasBacklog {
-		if firstN := min(streamSmoothPieceRunes, s.bufferedRunes); firstN > 0 {
+	s.noteArrival(nRunes, now)
+	s.pushPieces(splitSmoothPieces(ev, now))
+	if !hadBacklog && isLarge {
+		if firstN := min(streamSmoothHeadRunes, s.bufferedRunes); firstN > 0 {
 			out = append(out, s.popRunes(firstN)...)
 		}
 		s.carryRunes = 0
@@ -265,8 +303,7 @@ func (s *streamSmoother) push(ev model.ChatEvent, now time.Time) []model.ChatEve
 	}
 
 	if s.len() == 0 {
-		s.nextAt = time.Time{}
-		s.carryRunes = 0
+		s.resetPace()
 	} else if s.nextAt.IsZero() {
 		s.lastTickAt = now
 		s.nextAt = now.Add(streamSmoothTickInterval)
@@ -276,7 +313,7 @@ func (s *streamSmoother) push(ev model.ChatEvent, now time.Time) []model.ChatEve
 
 func (s *streamSmoother) tick(now time.Time) []model.ChatEvent {
 	if s.len() == 0 {
-		s.nextAt = time.Time{}
+		s.resetPace()
 		return nil
 	}
 	dt := streamSmoothTickInterval
@@ -285,18 +322,42 @@ func (s *streamSmoother) tick(now time.Time) []model.ChatEvent {
 	}
 	s.lastTickAt = now
 
-	s.carryRunes = min(s.carryRunes+s.runesPerSec(now)*dt.Seconds(), streamSmoothMaxCarryRunes)
-	need := min(streamSmoothMinEmitRunes, s.bufferedRunes)
-	var out []model.ChatEvent
-	if emitN := min(int(s.carryRunes), streamSmoothMaxEmitRunesPerTick, s.bufferedRunes); emitN >= need && emitN > 0 {
-		out = s.popRunes(emitN)
-		s.carryRunes = max(s.carryRunes-float64(emitN), 0)
+	base := s.arrivalRate(now, dt)
+	lead := streamSmoothMinTargetLead
+	if s.burstGapEWMA > 0 {
+		lead = min(max(time.Duration(float64(s.burstGapEWMA)*streamSmoothLeadGapFactor), streamSmoothMinTargetLead), streamSmoothMaxTargetLead)
 	}
+	targetBuf := max(base*lead.Seconds(), 1)
+	level := float64(s.bufferedRunes) / targetBuf
+	var factor float64
+	if level < 1 {
+		factor = 0.45 + 0.55*level
+	} else {
+		factor = min(1.0+(level-1)*0.9, 3.0)
+	}
+	if age := now.Sub(s.queue[s.head].at); age > streamSmoothMaxHold*7/10 {
+		factor = max(factor, 4.0)
+	}
+	playRate := max(base*factor, streamSmoothMinPlayRate)
+	s.carryRunes = min(s.carryRunes+playRate*dt.Seconds(), 256)
+	emitN := min(int(s.carryRunes), s.bufferedRunes)
+	if age := now.Sub(s.queue[s.head].at); age > streamSmoothMaxHold && emitN < s.queue[s.head].runes {
+		emitN = min(s.bufferedRunes, s.queue[s.head].runes)
+	}
+	if emitN <= 0 {
+		return s.advanceNextAt(now)
+	}
+	out := s.popRunes(emitN)
+	s.carryRunes = max(s.carryRunes-float64(emitN), 0)
+	return append(out, s.advanceNextAt(now)...)
+}
 
+func (s *streamSmoother) advanceNextAt(now time.Time) []model.ChatEvent {
 	if s.len() == 0 {
-		s.nextAt = time.Time{}
-		s.carryRunes = 0
-	} else if s.nextAt.IsZero() {
+		s.resetPace()
+		return nil
+	}
+	if s.nextAt.IsZero() {
 		s.nextAt = now.Add(streamSmoothTickInterval)
 	} else {
 		s.nextAt = s.nextAt.Add(streamSmoothTickInterval)
@@ -304,24 +365,27 @@ func (s *streamSmoother) tick(now time.Time) []model.ChatEvent {
 			s.nextAt = now.Add(streamSmoothTickInterval)
 		}
 	}
-	return out
+	return nil
 }
 
-// flush 立即按原顺序排空全部剩余文本，用于 EOF、错误与工具调用等不能延迟的边界。
+// flush 立即按原顺序排空全部剩余文本，用于 EOF、错误、工具调用、Synthetic 提示与形态切换等不能延迟的边界。
 func (s *streamSmoother) flush() []model.ChatEvent {
 	var out []model.ChatEvent
 	for s.len() > 0 {
 		out = append(out, s.pop().event())
 	}
-	s.nextAt = time.Time{}
-	s.lastTickAt = time.Time{}
-	s.carryRunes = 0
-	s.holdUntil = time.Time{}
+	s.resetPace()
 	s.prevDeltaAt = time.Time{}
-	s.clusterStartAt = time.Time{}
-	s.gapEWMA = 0
+	s.tightCount = 0
+	s.kind = 0
 	s.bufferedBytes = 0
 	s.bufferedRunes = 0
+	s.samplesT = nil
+	s.samplesN = nil
+	s.sampleHead = 0
+	s.winRunes = 0
+	s.arrRate = 0
+	s.burstGapEWMA = 0
 	return out
 }
 

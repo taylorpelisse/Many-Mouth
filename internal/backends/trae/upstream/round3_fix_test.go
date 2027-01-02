@@ -39,15 +39,6 @@ func streamTestTranslator() *Translator {
 
 func TestStreamCallParamsPreservesUpstreamOrder(t *testing.T) {
 	tr := streamTestTranslator()
-	ev := tr.Feed(SSEEvent{
-		Name: "tool_call_params",
-		Data: `{"id":"c1","name":"f","params":{"b":"x","a":"y"}}`,
-	})
-	if got := collectArgFragments(ev); got != `{"b":"x","a":"y` {
-		t.Fatalf("order fragments = %q, want upstream key order", got)
-	}
-
-	tr = streamTestTranslator()
 	first := collectArgFragments(tr.FeedEvent("tool_call_params", map[string]any{
 		"id": "c1", "name": "f", "params": map[string]string{"b": "x"},
 	}))
@@ -97,14 +88,6 @@ func TestFinishStreamedArgumentsPreservesParsedOrder(t *testing.T) {
 	}
 }
 
-func TestRenderArgumentsXMLPreservesKeyOrder(t *testing.T) {
-	got := RenderArgumentsXML(`{"z":"1","a":"2","nested":{"b":1,"a":2}}`, 2000)
-	want := `<parameter=z>1</parameter><parameter=a>2</parameter><parameter=nested>{"b":1,"a":2}</parameter>`
-	if got != want {
-		t.Fatalf("rendered = %q, want %q", got, want)
-	}
-}
-
 func TestNativeAdaptPendingFiltersEmptyName(t *testing.T) {
 	input := make(chan NativeSSEEvent, 8)
 	input <- NativeSSEEvent{Event: "tool_call", Data: map[string]any{"toolcall_id": "empty", "arguments": "{}"}}
@@ -135,7 +118,7 @@ func TestV5AdaptParamsOrderAndTranslatorStreaming(t *testing.T) {
 	turn := &NativeTurn{ConversationID: "conv-1", Protocol: "v5", UserMessageID: "m1", RequestSeq: 1}
 	body := map[string]any{"input": map[string]any{"user_message": map[string]any{"messages": []any{}}}}
 	backMap := map[string]string{NativeMcpToolPrefix + "Read": "Read"}
-	ch := V5Adapt(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, backMap, 0)
+	ch := V5AdaptFull(context.Background(), server.Client(), cfg, ep, "token", "user", account.DeviceProfile{DeviceID: "dev"}, turn, body, backMap, 0, V5AdaptOptions{})
 	var events []map[string]any
 	for ev := range ch {
 		events = append(events, ev)

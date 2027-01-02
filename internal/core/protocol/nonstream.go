@@ -26,7 +26,9 @@ func collectEvents(events []model.ChatEvent) (*collectedEvents, error) {
 		case model.EventTextDelta:
 			out.text.WriteString(ev.Text)
 		case model.EventReasoningDelta:
-			out.reasoning.WriteString(ev.Reasoning)
+			if !ev.Synthetic {
+				out.reasoning.WriteString(ev.Reasoning)
+			}
 		case model.EventToolCallDelta:
 			if ev.ToolCall != nil {
 				accumulateToolCall(out.calls, &out.order, ev.ToolCall, ev.ToolCall.Done)
@@ -79,6 +81,11 @@ func encodeAnthropicNonStream(req *model.ChatRequest, events []model.ChatEvent, 
 		text, clipped = TruncateToTokens(text, maxTokens)
 	}
 	content := make([]map[string]any, 0)
+	if req != nil && req.Thinking {
+		if reasoning := col.reasoning.String(); reasoning != "" {
+			content = append(content, map[string]any{"type": "thinking", "thinking": reasoning, "signature": ""})
+		}
+	}
 	if text != "" {
 		content = append(content, map[string]any{"type": "text", "text": text})
 	}
@@ -223,6 +230,10 @@ func encodeResponsesNonStream(req *model.ChatRequest, events []model.ChatEvent, 
 	for _, item := range output {
 		outList = append(outList, item)
 	}
+	store := true
+	if opts.Store != nil {
+		store = *opts.Store
+	}
 	response := map[string]any{
 		"id":                   responseID,
 		"object":               "response",
@@ -234,7 +245,7 @@ func encodeResponsesNonStream(req *model.ChatRequest, events []model.ChatEvent, 
 		"output":               outList,
 		"parallel_tool_calls":  parallel,
 		"previous_response_id": previous,
-		"store":                true,
+		"store":                store,
 		"usage":                responsesUsageMap(col.usage),
 	}
 	body, err := marshalJSON(response)
